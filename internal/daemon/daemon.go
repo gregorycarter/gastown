@@ -3403,20 +3403,47 @@ func (d *Daemon) dispatchQueuedWorkCleanupOnly() {
 	}
 }
 
+// hq-ttcq4j: one polecat spawn is ~3.5 min, so the former flat 5 min dispatch
+// timeout cut the batch after the first spawn — at most one polecat per tick
+// while dozens were ready. Give the tick a batch-sized budget and pass its
+// deadline to `gt scheduler run`, which stops STARTING spawns that cannot finish
+// in time (dispatchTickDeadline), so this outer timeout is only a backstop and
+// never SIGKILLs a spawn mid-flight. The dispatch runs synchronously in the
+// heartbeat (which also runs the Dolt health check, witness/refinery respawn and
+// convoy work), so the budget bounds how long a drain-heavy tick blocks those;
+// 10 min is a deliberate balance (~2-3 spawns/tick vs 1), and part 2 (worktree
+// reuse) multiplies it. Tunable.
+const (
+	schedulerDispatchTickBudget     = 10 * time.Minute
+	schedulerDispatchDeadlineMargin = 30 * time.Second
+)
+
+// schedulerDispatchEnv returns the daemon dispatch env with the tick deadline
+// the scheduler uses to size the batch to the time left (hq-ttcq4j).
+func (d *Daemon) schedulerDispatchEnv(deadline time.Time) []string {
+	return append(
+		beads.BuildMutationRoutingBDEnv(os.Environ(), filepath.Join(d.config.TownRoot, ".beads")),
+		"GT_DAEMON=1",
+		fmt.Sprintf("GT_SCHEDULER_DISPATCH_DEADLINE_UNIX=%d", deadline.Unix()),
+	)
+}
+
 // dispatchQueuedRecoveryOnly dispatches only same-worker recovery contexts.
 // Used when pressure defers new polecat work. An older gt without the flag is
 // logged and ignored.
 func (d *Daemon) dispatchQueuedRecoveryOnly() {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	budget := schedulerDispatchTickBudget
+	deadline := time.Now().Add(budget - schedulerDispatchDeadlineMargin)
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "gt", "scheduler", "run", "--recovery-only")
 	setSysProcAttr(cmd)
 	cmd.Dir = d.config.TownRoot
-	cmd.Env = append(beads.BuildMutationRoutingBDEnv(os.Environ(), filepath.Join(d.config.TownRoot, ".beads")), "GT_DAEMON=1")
+	cmd.Env = d.schedulerDispatchEnv(deadline)
 	out, err := cmd.CombinedOutput()
 	switch {
 	case ctx.Err() == context.DeadlineExceeded:
-		d.logger.Printf("Scheduler recovery-only dispatch timed out after 5m")
+		d.logger.Printf("Scheduler recovery-only dispatch timed out after %s", budget)
 	case err != nil && strings.Contains(string(out), "unknown flag"):
 		d.logger.Printf("Scheduler recovery-only unavailable in this gt build; recovery waits for pressure to clear")
 	case err != nil:
@@ -3427,15 +3454,17 @@ func (d *Daemon) dispatchQueuedRecoveryOnly() {
 }
 
 func (d *Daemon) dispatchQueuedWork() {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	budget := schedulerDispatchTickBudget
+	deadline := time.Now().Add(budget - schedulerDispatchDeadlineMargin)
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "gt", "scheduler", "run")
 	setSysProcAttr(cmd)
 	cmd.Dir = d.config.TownRoot
-	cmd.Env = append(beads.BuildMutationRoutingBDEnv(os.Environ(), filepath.Join(d.config.TownRoot, ".beads")), "GT_DAEMON=1")
+	cmd.Env = d.schedulerDispatchEnv(deadline)
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() == context.DeadlineExceeded {
-		d.logger.Printf("Scheduler dispatch timed out after 5m")
+		d.logger.Printf("Scheduler dispatch timed out after %s", budget)
 	} else if err != nil {
 		d.logger.Printf("Scheduler dispatch failed: %v (output: %s)", err, string(out))
 	} else if len(out) > 0 {

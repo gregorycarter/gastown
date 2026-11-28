@@ -144,3 +144,34 @@ func TestShouldReportInfraFailureOncePerContext(t *testing.T) {
 		t.Fatal("a different context should still report")
 	}
 }
+
+func TestDispatchTickBudgetIsADeferral(t *testing.T) {
+	// hq-ttcq4j: running out of tick time leaves the bead queued (a deferral),
+	// never a recorded dispatch failure that would burn respawn/circuit-breaker.
+	if !isDispatchDeferral(errDispatchTickBudget) {
+		t.Fatal("errDispatchTickBudget must be a deferral")
+	}
+	if !isDispatchDeferral(fmt.Errorf("wrap: %w", errDispatchTickBudget)) {
+		t.Fatal("a wrapped errDispatchTickBudget must be a deferral")
+	}
+	if isDispatchDeferral(errors.New("some other dispatch failure")) {
+		t.Fatal("an unrelated error must not be a deferral")
+	}
+}
+
+func TestDispatchTickDeadline(t *testing.T) {
+	// hq-ttcq4j: the daemon passes the tick deadline; a manual run has none.
+	t.Setenv("GT_SCHEDULER_DISPATCH_DEADLINE_UNIX", "")
+	if !dispatchTickDeadline().IsZero() {
+		t.Fatal("no deadline env -> zero (manual run is untimed)")
+	}
+	t.Setenv("GT_SCHEDULER_DISPATCH_DEADLINE_UNIX", "not-a-number")
+	if !dispatchTickDeadline().IsZero() {
+		t.Fatal("invalid deadline env -> zero")
+	}
+	want := time.Now().Add(10 * time.Minute).Unix()
+	t.Setenv("GT_SCHEDULER_DISPATCH_DEADLINE_UNIX", fmt.Sprintf("%d", want))
+	if got := dispatchTickDeadline(); got.Unix() != want {
+		t.Fatalf("deadline = %d, want %d", got.Unix(), want)
+	}
+}

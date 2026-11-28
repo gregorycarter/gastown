@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -112,9 +113,38 @@ func schedulerRespawnHold(townRoot string) func(capacity.PendingBead) string {
 	}
 }
 
+// errDispatchTickBudget defers a bead — leaves it queued with no recorded
+// failure — when the dispatch tick has too little time left to finish another
+// polecat spawn (hq-ttcq4j). Without this the daemon's whole-batch timeout
+// SIGKILLed `gt scheduler run` after the first ~3.5 min spawn, so a tick landed
+// at most one polecat while dozens were ready.
+var errDispatchTickBudget = errors.New("dispatch tick budget exhausted")
+
+// perSpawnDispatchBudget is the time one polecat spawn is expected to need; a
+// tick stops starting new spawns once less than this remains before its
+// deadline, so the daemon's outer timeout never SIGKILLs a spawn mid-flight.
+const perSpawnDispatchBudget = 5 * time.Minute
+
+// dispatchTickDeadline is the wall-clock deadline the daemon sets for this
+// dispatch tick, or the zero time for a manual, untimed `gt scheduler run`.
+func dispatchTickDeadline() time.Time {
+	raw := os.Getenv("GT_SCHEDULER_DISPATCH_DEADLINE_UNIX")
+	if raw == "" {
+		return time.Time{}
+	}
+	sec, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || sec <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(sec, 0)
+}
+
 // isDispatchDeferral reports whether a dispatch error only defers this bead:
 // its slot goes to the next ready bead in the same cycle.
 func isDispatchDeferral(err error) bool {
+	if errors.Is(err, errDispatchTickBudget) {
+		return true
+	}
 	class := classifyDispatchFailure(err)
 	return class == dispatchFailureRespawnLimit || class == dispatchFailureAndon
 }
@@ -496,11 +526,21 @@ func dispatchScheduledWorkFiltered(townRoot, actor string, batchOverride int, dr
 	successfulRigs := make(map[string]bool)
 	// Track polecat names from dispatch results, keyed by context bead ID.
 	polecatNames := make(map[string]string)
+	// hq-ttcq4j: the tick's wall-clock deadline (set by the daemon), used to
+	// size the batch to the time left; zero for a manual run (no limit).
+	dispatchDeadline := dispatchTickDeadline()
 	cycle := &capacity.DispatchCycle{
 		Validate: func(b capacity.PendingBead) error {
 			return validatePendingBeadForDispatch(townRoot, b, true)
 		},
 		Execute: func(b capacity.PendingBead) error {
+			// hq-ttcq4j: do not start a spawn that cannot finish before the tick
+			// deadline — leave it queued for the next tick. This sizes the batch
+			// to the time left so the daemon's outer timeout never SIGKILLs a spawn
+			// mid-flight (which would leak a half-created worktree + reservation).
+			if !dispatchDeadline.IsZero() && time.Until(dispatchDeadline) < perSpawnDispatchBudget {
+				return errDispatchTickBudget
+			}
 			result, err := dispatchSingleBead(b, townRoot, actor)
 			if err != nil {
 				return err
@@ -522,6 +562,13 @@ func dispatchScheduledWorkFiltered(townRoot, actor string, batchOverride int, dr
 			return beadsForPendingContext(townRoot, b).CloseSlingContext(b.ID, "dispatched")
 		},
 		OnFailure: func(b capacity.PendingBead, err error) {
+			// hq-ttcq4j: a tick-budget deferral is not a failure — the bead never
+			// started; leave its context queued for the next tick, record nothing.
+			if errors.Is(err, errDispatchTickBudget) {
+				fmt.Fprintf(os.Stderr, "%s Dispatch tick out of time; leaving %s queued for the next tick\n",
+					style.Dim.Render("○"), b.WorkBeadID)
+				return
+			}
 			var onSuccessErr *capacity.ErrOnSuccessFailed
 			var admissionErr *polecatCapacityAdmissionError
 			if errors.As(err, &onSuccessErr) {
