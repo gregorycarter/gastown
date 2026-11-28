@@ -449,11 +449,16 @@ func dispatchScheduledWorkFiltered(townRoot, actor string, batchOverride int, dr
 
 	// Preserve dependency-unblocked work before filling slots with new work.
 	if isDaemonDispatch() {
-		if _, err := reconcileWaitingWorkers(townRoot, false); err != nil {
-			fmt.Fprintf(os.Stderr, "waiting worker recovery: %v\n", err)
-		}
-		if _, err := recoverDependencies(townRoot, false); err != nil {
-			fmt.Fprintf(os.Stderr, "dependency recovery: %v\n", err)
+		// hq-bcaobx: run recovery for each rig that actually has a checkout here,
+		// not once with no rig — which defaulted to the removed hisn rig and made
+		// bd fail every tick with cmd.Dir set to the missing hisn/mayor/rig.
+		for _, rig := range recoverableRigs(townRoot) {
+			if _, err := reconcileWaitingWorkers(townRoot, false, rig); err != nil {
+				fmt.Fprintf(os.Stderr, "waiting worker recovery (%s): %v\n", rig, err)
+			}
+			if _, err := recoverDependencies(townRoot, false, rig); err != nil {
+				fmt.Fprintf(os.Stderr, "dependency recovery (%s): %v\n", rig, err)
+			}
 		}
 	}
 

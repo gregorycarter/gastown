@@ -2,6 +2,8 @@ package cmd
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -18,14 +20,48 @@ func recoveryRig(name string) (recoveryRigSpec, error) {
 		return recoveryRigSpec{}, fmt.Errorf("recovery is not enabled for rig %q", name)
 	}
 }
+
+// recoveryName returns the explicitly named rig, or "" when none was given. It
+// no longer defaults to a rig: dispatch enumerates recoverableRigs and passes
+// each name explicitly, so an empty call fails safe (recoveryRig("") errors)
+// instead of pointing recovery at the removed hisn checkout (hq-bcaobx).
 func recoveryName(names []string) string {
 	if len(names) == 0 {
-		return "hisn"
-	} // existing Hisn callers retain their contract
+		return ""
+	}
 	return names[0]
 }
+
+// recoverySpecRigs are the rigs that have a recovery spec. A rig is actually
+// recoverable only if it is also unparked and its mayor/rig checkout exists
+// (recoverableRigs); hisn keeps its spec for routing/tests but is skipped on a
+// host where its checkout has been removed.
+var recoverySpecRigs = []string{"hisn", "kasb_core"}
+
+// recoverableRigs lists the rigs dispatch should run waiting-worker and
+// dependency recovery for: those with a recovery spec, not parked/docked, and
+// whose mayor/rig checkout still exists on disk. Running recovery with no rig
+// used to default to hisn and fail every tick once hisn was removed, because bd
+// ran with cmd.Dir set to the missing hisn/mayor/rig (hq-bcaobx).
+func recoverableRigs(townRoot string) []string {
+	var out []string
+	for _, name := range recoverySpecRigs {
+		if _, err := recoveryRig(name); err != nil {
+			continue
+		}
+		if parked, _ := IsRigParkedOrDocked(townRoot, name); parked {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(townRoot, name, "mayor", "rig")); err != nil {
+			continue
+		}
+		out = append(out, name)
+	}
+	return out
+}
+
 func recoveryRigForSource(id string) (recoveryRigSpec, error) {
-	for _, name := range []string{"hisn", "kasb_core"} {
+	for _, name := range recoverySpecRigs {
 		spec, _ := recoveryRig(name)
 		if strings.HasPrefix(id, spec.Prefix+"-") {
 			return spec, nil

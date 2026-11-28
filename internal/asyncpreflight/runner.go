@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -119,11 +120,22 @@ func ExecInGroup(ctx context.Context, dir string, argv []string, log io.Writer) 
 	go func() {
 		select {
 		case <-ctx.Done():
-			_ = syscall.Kill(-c.Process.Pid, syscall.SIGTERM)
+			// A direct SIGTERM to the runner (e.g. freeing a heavy-work slot)
+			// cancels ctx here. Kill the preflight's ENTIRE descendant tree, not
+			// just the leader's own process group: grandchildren that forked into
+			// their own groups (docker, a script that setsids) otherwise survive and
+			// keep the slot busy. Snapshot the groups before signalling, since
+			// killing reparents survivors and loses the ppid chain (.83 subtree kill).
+			groups := descendantPgids(c.Process.Pid)
+			for _, pg := range groups {
+				_ = syscall.Kill(-pg, syscall.SIGTERM)
+			}
 			select {
 			case <-done:
 			case <-time.After(30 * time.Second):
-				_ = syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
+				for _, pg := range groups {
+					_ = syscall.Kill(-pg, syscall.SIGKILL)
+				}
 			}
 		case <-done:
 		}
@@ -144,6 +156,74 @@ func ExecInGroup(ctx context.Context, dir string, argv []string, log io.Writer) 
 		return exitErr.ExitCode(), nil
 	}
 	return -1, err
+}
+
+// descendantPgids returns the distinct process-group ids of rootPid and all of
+// its descendants, so a cancel can also kill grandchildren that forked into
+// their own groups — not just the leader's group. It snapshots the process table
+// once; on any failure it falls back to the leader's own group, never fewer, so
+// it can only ever kill more than the old single-group behaviour, never less.
+func descendantPgids(rootPid int) []int {
+	children, pgid, err := processTable()
+	if err != nil {
+		return []int{rootPid}
+	}
+	groups := map[int]bool{rootPid: true}
+	if pg, ok := pgid[rootPid]; ok {
+		groups[pg] = true
+	}
+	seen := map[int]bool{rootPid: true}
+	queue := []int{rootPid}
+	for len(queue) > 0 {
+		p := queue[0]
+		queue = queue[1:]
+		for _, child := range children[p] {
+			if seen[child] {
+				continue
+			}
+			seen[child] = true
+			if pg, ok := pgid[child]; ok {
+				groups[pg] = true
+			}
+			queue = append(queue, child)
+		}
+	}
+	out := make([]int, 0, len(groups))
+	for pg := range groups {
+		if pg > 1 { // never signal pgid 0 (every process) or 1 (init)
+			out = append(out, pg)
+		}
+	}
+	if len(out) == 0 {
+		return []int{rootPid}
+	}
+	return out
+}
+
+// processTable parses `ps -axo pid=,ppid=,pgid=` into a ppid->children map and a
+// pid->pgid map. ps is portable across the Linux runner containers and macOS.
+func processTable() (map[int][]int, map[int]int, error) {
+	out, err := exec.Command("ps", "-axo", "pid=,ppid=,pgid=").Output()
+	if err != nil {
+		return nil, nil, err
+	}
+	children := map[int][]int{}
+	pgid := map[int]int{}
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 3 {
+			continue
+		}
+		pid, e1 := strconv.Atoi(f[0])
+		pp, e2 := strconv.Atoi(f[1])
+		pg, e3 := strconv.Atoi(f[2])
+		if e1 != nil || e2 != nil || e3 != nil {
+			continue
+		}
+		children[pp] = append(children[pp], pid)
+		pgid[pid] = pg
+	}
+	return children, pgid, nil
 }
 
 // Run executes the preflight recorded in markerPath and records the outcome.

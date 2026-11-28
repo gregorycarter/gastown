@@ -78,7 +78,7 @@ esac
 			t.Setenv("GT_DOLT_PORT", "45454")
 			beads.ResetBdAllowStaleCacheForTest()
 			t.Cleanup(beads.ResetBdAllowStaleCacheForTest)
-			b := mqResumeBeads(town)
+			b := mqResumeBeads(town, "hisn") // recoveryName no longer defaults to hisn (hq-bcaobx); name it explicitly
 			assigned, err := b.List(beads.ListOptions{Assignee: "hisn/polecats/quartz", Status: "all", Priority: -1})
 			if err != nil || len(assigned) != 1 || assigned[0].ID != "hisn-test.1" {
 				t.Fatalf("assignment lookup = %v, %v", assigned, err)
