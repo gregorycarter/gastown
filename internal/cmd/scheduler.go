@@ -109,6 +109,8 @@ hygiene. Safe to run at any time; combine with --dry-run to preview.`,
 func init() {
 	// Status flags
 	schedulerStatusCmd.Flags().BoolVar(&schedulerStatusJSON, "json", false, "Output as JSON")
+	schedulerStatusCmd.Flags().BoolVar(&schedulerStatusFresh, "fresh", false, "Bypass the ~30s shared snapshot cache and recompute (also: GT_SCHEDULER_STATUS_FRESH)")
+	schedulerListCmd.Flags().BoolVar(&schedulerStatusFresh, "fresh", false, "Bypass the ~30s shared snapshot cache and recompute (also: GT_SCHEDULER_STATUS_FRESH)")
 
 	// List flags
 	schedulerListCmd.Flags().BoolVar(&schedulerListJSON, "json", false, "Output as JSON")
@@ -156,27 +158,22 @@ func runSchedulerStatus(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	state, err := capacity.LoadState(townRoot)
+	// kasb-y3hty: the expensive snapshot (queue + capacity) is shared across the
+	// observer callers (status, list, rig_snapshot, pre-pass, board) via a short
+	// .runtime cache. The daemon's dispatch path never reads this; it is fresh.
+	snap, err := schedulerStatusSnapshotFor(townRoot)
 	if err != nil {
-		return fmt.Errorf("loading scheduler state: %w", err)
+		return fmt.Errorf("scheduler status: %w", err)
 	}
-
-	capacitySnapshot, err := polecatCapacitySnapshotForTown(townRoot)
-	if err != nil {
-		return fmt.Errorf("loading polecat capacity: %w", err)
-	}
-
+	// schedulerCfg is only needed for the per-rig WIP limit labels below; it is a
+	// cheap local config read, not part of the cached snapshot.
 	schedulerCfg, err := loadSchedulerConfig(townRoot)
 	if err != nil {
 		return err
 	}
-	wipCap := schedulerWIPCap(schedulerCfg, capacitySnapshot)
-	wipCapped := wipCappedRigs(wipCap, capacitySnapshot)
-
-	scheduled, err := listScheduledBeadsWithWIP(townRoot, &wipCap)
-	if err != nil {
-		return fmt.Errorf("listing scheduled beads: %w", err)
-	}
+	capacitySnapshot := snap.Capacity
+	wipCapped := snap.WIPCapped
+	scheduled := snap.Scheduled
 
 	if schedulerStatusJSON {
 		out := struct {
@@ -191,12 +188,12 @@ func runSchedulerStatus(cmd *cobra.Command, args []string) error {
 			Beads          []scheduledBeadInfo     `json:"beads"`
 		}{
 			WIPCapped:      wipCapped,
-			Paused:         state.Paused,
-			PausedBy:       state.PausedBy,
+			Paused:         snap.Paused,
+			PausedBy:       snap.PausedBy,
 			ScheduledTotal: len(scheduled),
 			ActivePolecats: capacitySnapshot.ActiveSessions,
 			Capacity:       capacitySnapshot,
-			LastDispatchAt: state.LastDispatchAt,
+			LastDispatchAt: snap.LastDispatchAt,
 			Beads:          scheduled,
 		}
 		for _, b := range scheduled {
@@ -217,8 +214,8 @@ func runSchedulerStatus(cmd *cobra.Command, args []string) error {
 	}
 
 	fmt.Printf("%s\n\n", style.Bold.Render("Scheduler Status"))
-	if state.Paused {
-		fmt.Printf("  State:    %s (by %s)\n", style.Warning.Render("PAUSED"), state.PausedBy)
+	if snap.Paused {
+		fmt.Printf("  State:    %s (by %s)\n", style.Warning.Render("PAUSED"), snap.PausedBy)
 	} else {
 		fmt.Printf("  State:    active\n")
 	}
@@ -256,8 +253,8 @@ func runSchedulerStatus(cmd *cobra.Command, args []string) error {
 			fmt.Println(line)
 		}
 	}
-	if state.LastDispatchAt != "" {
-		fmt.Printf("  Last dispatch: %s (%d beads)\n", state.LastDispatchAt, state.LastDispatchCount)
+	if snap.LastDispatchAt != "" {
+		fmt.Printf("  Last dispatch: %s (%d beads)\n", snap.LastDispatchAt, snap.LastDispatchCount)
 	}
 
 	return nil
@@ -283,20 +280,13 @@ func runSchedulerList(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	// The WIP cap annotation is best effort: list must still work when the
-	// capacity snapshot (tmux, agent beads) is unavailable.
-	var wipCap *capacity.WIPCap
-	if schedulerCfg, cfgErr := loadSchedulerConfig(townRoot); cfgErr == nil {
-		if snapshot, snapErr := polecatCapacitySnapshotForTownNoCleanup(townRoot); snapErr == nil {
-			w := schedulerWIPCap(schedulerCfg, snapshot)
-			wipCap = &w
-		}
-	}
-
-	scheduled, err := listScheduledBeadsWithWIP(townRoot, wipCap)
+	// kasb-y3hty: share the short-cached snapshot with `status` and the other
+	// observer callers (the WIP annotation is still best effort inside it).
+	snap, err := schedulerStatusSnapshotFor(townRoot)
 	if err != nil {
-		return fmt.Errorf("listing scheduled beads: %w", err)
+		return fmt.Errorf("scheduler list: %w", err)
 	}
+	scheduled := snap.Scheduled
 
 	if schedulerListJSON {
 		enc := json.NewEncoder(os.Stdout)
@@ -391,6 +381,9 @@ func runSchedulerClear(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	// kasb-y3hty: clearing changes the queue; drop the shared status cache.
+	defer invalidateSchedulerStatusCache(townRoot)
+
 	if schedulerClearBead != "" {
 		// Close ALL sling contexts for this specific work bead (there may be
 		// duplicates if concurrent scheduleBead calls raced past idempotency).
@@ -450,6 +443,10 @@ func runSchedulerRun(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+
+	// kasb-y3hty: a dispatch changes the queue; drop the shared status cache so
+	// the next reader recomputes. The dispatch itself never reads the cache.
+	defer invalidateSchedulerStatusCache(townRoot)
 
 	if schedulerRunCleanupOnly {
 		return runSchedulerQueueHygiene(townRoot, schedulerRunDryRun)
