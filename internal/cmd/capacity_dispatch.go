@@ -447,21 +447,35 @@ func dispatchScheduledWorkFiltered(townRoot, actor string, batchOverride int, dr
 	}
 	defer func() { _ = fileLock.Unlock() }()
 
-	// Preserve dependency-unblocked work before filling slots with new work.
+	// hq-do0x4b: the per-rig recovery walk (reconcileWaitingWorkers +
+	// recoverDependencies) is a serial, per-worker bd + git ls-remote scan. On a
+	// busy kasb town (20+ polecat dirs, 16 holding an open MR) that walk can
+	// consume the whole daemon dispatch budget, so dispatch never reaches free
+	// capacity and slots sit idle (observed: no dispatch 06:36-07:24Z with 29
+	// ready and 3 free). Keep it off the critical path to dispatch:
+	//   - a recovery-only pass (pressure defers new work) still runs the walk up
+	//     front, because its only job is to produce recovery contexts for the
+	//     filtered plan below;
+	//   - a normal pass dispatches to free slots first and runs the walk
+	//     afterwards (deferred, still under the dispatch lock), so a slow walk can
+	//     never starve dispatch. Work the walk re-queues dispatches next tick.
 	if isDaemonDispatch() {
-		// hq-bcaobx: run recovery for each rig that actually has a checkout here,
-		// not once with no rig — which defaulted to the removed hisn rig and made
-		// bd fail every tick with cmd.Dir set to the missing hisn/mayor/rig.
-		for _, rig := range recoverableRigs(townRoot) {
-			if _, err := reconcileWaitingWorkers(townRoot, false, rig); err != nil {
-				fmt.Fprintf(os.Stderr, "waiting worker recovery (%s): %v\n", rig, err)
-			}
-			if _, err := recoverDependencies(townRoot, false, rig); err != nil {
-				fmt.Fprintf(os.Stderr, "dependency recovery (%s): %v\n", rig, err)
-			}
+		if keep != nil {
+			runDaemonRecoveryWalkFn(townRoot)
+		} else {
+			defer runDaemonRecoveryWalkFn(townRoot)
 		}
 	}
 
+	return dispatchQueuedPlanFn(townRoot, actor, batchOverride, keep)
+}
+
+// dispatchQueuedPlan tops up the queue from `bd ready`, plans, and runs the
+// dispatch cycle for the (possibly recovery-filtered) scheduled work. It is
+// split from dispatchScheduledWorkFiltered so the daemon recovery-walk ordering
+// (hq-do0x4b) can be asserted in a unit test through dispatchQueuedPlanFn,
+// without the body reaching bd/git/tmux.
+func dispatchQueuedPlan(townRoot, actor string, batchOverride int, keep func(capacity.PendingBead) bool) (int, error) {
 	// Supply step: top the queue up from `bd ready` before planning, so
 	// (skipped for a recovery-only pass: pressure defers new work, and feeding
 	// would only add Dolt load)
@@ -646,6 +660,34 @@ func dispatchScheduledWorkFiltered(townRoot, actor string, batchOverride int, dr
 
 	return report.Dispatched, nil
 }
+
+// runDaemonRecoveryWalk preserves completed-but-waiting workers and re-queues
+// dependency-unblocked work for every rig that has a live checkout here. It is a
+// serial, per-worker bd + git ls-remote scan, so callers keep it off the
+// critical path to dispatch (hq-do0x4b): a normal daemon pass defers it until
+// after dispatch, a recovery-only pass runs it up front.
+//
+// hq-bcaobx: recover each rig that actually has a checkout here, not once with
+// no rig — which defaulted to the removed hisn rig and made bd fail every tick
+// with cmd.Dir set to the missing hisn/mayor/rig.
+func runDaemonRecoveryWalk(townRoot string) {
+	for _, rig := range recoverableRigs(townRoot) {
+		if _, err := reconcileWaitingWorkers(townRoot, false, rig); err != nil {
+			fmt.Fprintf(os.Stderr, "waiting worker recovery (%s): %v\n", rig, err)
+		}
+		if _, err := recoverDependencies(townRoot, false, rig); err != nil {
+			fmt.Fprintf(os.Stderr, "dependency recovery (%s): %v\n", rig, err)
+		}
+	}
+}
+
+// Seams for the daemon recovery-walk ordering (hq-do0x4b): a unit test overrides
+// both to assert a normal pass dispatches before the walk and a recovery-only
+// pass runs the walk first. Production always uses the real implementations.
+var (
+	runDaemonRecoveryWalkFn = runDaemonRecoveryWalk
+	dispatchQueuedPlanFn    = dispatchQueuedPlan
+)
 
 func printSchedulerDryRunPlan(dispatchPlan *schedulerDispatchPlan) {
 	if dispatchPlan.State.Paused {
