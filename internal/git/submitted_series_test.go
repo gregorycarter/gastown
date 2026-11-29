@@ -317,3 +317,46 @@ func TestSubmittedSeriesLandedReceipt_FetchesLanderCommitsFirst(t *testing.T) {
 		t.Fatalf("member B: receipt=%q err=%v", got, err)
 	}
 }
+
+// hq-ftw90s.1: a worker that merged the target into its branch (bt_land squashes
+// it as "merge-resolved") is the 29 Nov kasb-wisp-hhu9g1 shape. Its merged-in
+// side is target history only, so the exact tree proof applies; both the tip and
+// the pinned landed proofs must accept it.
+func TestSubmittedSeriesReceipts_AcceptMergeFromTarget(t *testing.T) {
+	f := newSubmittedSeriesFixture(t)
+	vswlGit(t, f.dir, "checkout", "-q", "submitted")
+	vswlGit(t, f.dir, "merge", "--no-ff", "-m", "merge target into branch", f.preLanding)
+	f.submitted = vswlGit(t, f.dir, "rev-parse", "HEAD")
+	vswlGit(t, f.dir, "checkout", "-q", f.branch)
+	preLanding := vswlCommitFile(t, f.dir, "after.txt", "target advances after the worker merged it\n", "target advances again")
+	landed := f.squash(t)
+	f.push(t)
+	g := NewGit(f.dir)
+	if got, err := g.SubmittedSeriesLandingReceipt("origin", f.branch, f.submitted, preLanding); err != nil || got != landed {
+		t.Fatalf("tip proof: receipt=%q err=%v, want %s", got, err, landed)
+	}
+	if got, err := g.SubmittedSeriesLandedReceipt("origin", f.branch, f.submitted, preLanding, landed); err != nil || got != landed {
+		t.Fatalf("landed proof: receipt=%q err=%v, want %s", got, err, landed)
+	}
+}
+
+// hq-ftw90s.1 custody: a merge whose side holds work NOT on the target stays
+// refused even when the landed tree contains that work (it would otherwise land
+// under this MR's receipt), and even when the merge also brought target history.
+func TestSubmittedSeriesReceipts_RejectMergeOfUnlandedSideWork(t *testing.T) {
+	f := newSubmittedSeriesFixture(t)
+	vswlGit(t, f.dir, "checkout", "-q", "-b", "side", f.preLanding)
+	vswlCommitFile(t, f.dir, "side.txt", "another worker's unlanded work\n", "unlanded side work")
+	vswlGit(t, f.dir, "checkout", "-q", "submitted")
+	vswlGit(t, f.dir, "merge", "--no-ff", "-m", "merge side (target plus unlanded work)", "side")
+	f.submitted = vswlGit(t, f.dir, "rev-parse", "HEAD")
+	vswlGit(t, f.dir, "checkout", "-q", f.branch)
+	preLanding := vswlCommitFile(t, f.dir, "after.txt", "target advances\n", "target advances again")
+	landed := f.squash(t)
+	f.push(t)
+	g := NewGit(f.dir)
+	requireSubmittedSeriesRejected(t, g, f.branch, f.submitted, preLanding)
+	if got, err := g.SubmittedSeriesLandedReceipt("origin", f.branch, f.submitted, preLanding, landed); err == nil || got != "" {
+		t.Fatalf("landed proof: receipt=%q err=%v, want rejection", got, err)
+	}
+}

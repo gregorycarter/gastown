@@ -91,8 +91,20 @@ func (g *Git) submittedSeriesReceipt(remote, branch, submitted, preLanding, land
 		return fail("submission and pre-landing revision require one unambiguous common base")
 	}
 	merges, err := g.run("rev-list", "--min-parents=2", base+".."+submitted)
-	if err != nil || merges != "" {
+	if err != nil {
 		return fail("only a linear submitted series can use final-net proof")
+	}
+	if merges != "" {
+		// hq-ftw90s.1: a merge that only brings target history in (a worker
+		// merging main into its branch; bt_land squashes such candidates) keeps
+		// every source-only commit on the first-parent chain. The proof below is
+		// tree-based, so content stays exact; this keeps custody exact too: a
+		// merged-in side branch that is not already on the target is refused.
+		all, errAll := g.run("rev-list", "--count", submitted, "^"+preLanding)
+		firstParent, errFP := g.run("rev-list", "--count", "--first-parent", submitted, "^"+preLanding)
+		if errAll != nil || errFP != nil || all != firstParent {
+			return fail("a merge in the submitted series brings in work that is not on the target")
+		}
 	}
 	// Raw -z begins with metadata, so run's whitespace trim cannot damage a
 	// filename beginning with whitespace. Disable rename folding to retain both
