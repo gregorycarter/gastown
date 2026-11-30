@@ -66,6 +66,25 @@ func moveDir(src, dest string) error {
 type Git struct {
 	workDir string
 	gitDir  string // Optional: explicit git directory (for bare repos)
+
+	// remoteTips, when set, answers RemoteBranchTip from a snapshot taken
+	// earlier (kasb-fxi7k). Only read-only screening callers set it; ok=false
+	// falls back to a live ls-remote.
+	remoteTips RemoteTipLookup
+}
+
+// RemoteTipLookup returns the tip SHA of refs/heads/<branch> on target from a
+// snapshot. ok=false means the snapshot cannot answer and the caller must ask
+// the remote. An empty sha with ok=true means the branch was absent.
+type RemoteTipLookup func(target, branch string) (sha string, ok bool)
+
+// WithRemoteTipLookup returns a copy of g whose RemoteBranchTip consults
+// lookup first. Use it only for screening decisions that are re-verified
+// live before anything destructive happens.
+func (g *Git) WithRemoteTipLookup(lookup RemoteTipLookup) *Git {
+	c := *g
+	c.remoteTips = lookup
+	return &c
 }
 
 // ErrUnsafeTownRootGitMutation is returned when a mutating git operation would
@@ -2044,6 +2063,11 @@ func (g *Git) RemoteBranchExists(remote, branch string) (bool, error) {
 // RemoteBranchTip returns the SHA at refs/heads/<branch> on the remote.
 // An empty SHA with nil error means the branch is missing.
 func (g *Git) RemoteBranchTip(remote, branch string) (string, error) {
+	if g.remoteTips != nil {
+		if sha, ok := g.remoteTips(remote, branch); ok {
+			return sha, nil
+		}
+	}
 	out, err := g.run("ls-remote", "--heads", remote, branch)
 	if err != nil {
 		return "", err

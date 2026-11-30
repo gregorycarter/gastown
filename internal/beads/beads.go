@@ -765,6 +765,10 @@ func (b *Beads) run(args ...string) ([]byte, error) {
 // --body-file=- that read multi-line content from stdin (avoids embedding
 // newlines in --description, which bd 1.0.3+ rejects).
 func (b *Beads) runWithStdin(stdinData []byte, args ...string) (_ []byte, retErr error) {
+	// kasb-fxi7k: a write invalidates memoised reads, both before it starts and
+	// after it ends, so no read that overlapped it is ever served from memo.
+	noteBdInvocation(args)
+	defer noteBdInvocation(args)
 	start := time.Now()
 	// Declare buffers before defer so the closure captures them after cmd.Run.
 	var stdout, stderr bytes.Buffer

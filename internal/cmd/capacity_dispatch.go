@@ -18,6 +18,7 @@ import (
 	"github.com/steveyegge/gastown/internal/config"
 	"github.com/steveyegge/gastown/internal/doltserver"
 	"github.com/steveyegge/gastown/internal/events"
+	"github.com/steveyegge/gastown/internal/polecat"
 	"github.com/steveyegge/gastown/internal/scheduler/capacity"
 	"github.com/steveyegge/gastown/internal/style"
 	"github.com/steveyegge/gastown/internal/witness"
@@ -472,7 +473,21 @@ func dispatchScheduledWorkFiltered(townRoot, actor string, batchOverride int, dr
 		}
 	}
 
-	return dispatchQueuedPlanFn(townRoot, actor, batchOverride, keep)
+	return withPassCaches(func() (int, error) {
+		return dispatchQueuedPlanFn(townRoot, actor, batchOverride, keep)
+	})
+}
+
+// withPassCaches runs one dispatch with the kasb-fxi7k per-pass read caches
+// on (polecat list and reuse screen, open sling-context listings). They end
+// when fn returns, before the deferred daemon recovery walk, so the walk
+// reads live state.
+func withPassCaches(fn func() (int, error)) (int, error) {
+	endPolecatPass := polecat.BeginPass()
+	defer endPolecatPass()
+	endReadMemo := beads.BeginReadMemo()
+	defer endReadMemo()
+	return fn()
 }
 
 // dispatchQueuedPlan tops up the queue from `bd ready`, plans, and runs the
@@ -565,9 +580,19 @@ func dispatchQueuedPlan(townRoot, actor string, batchOverride int, keep func(cap
 			if !dispatchDeadline.IsZero() && time.Until(dispatchDeadline) < perSpawnDispatchBudget {
 				return errDispatchTickBudget
 			}
+			// kasb-fxi7k: a sling writes beads (some through subprocesses) and
+			// changes a polecat; drop memoised reads on both sides of it.
+			beads.InvalidateReadMemo()
 			result, err := dispatchSingleBead(b, townRoot, actor)
+			beads.InvalidateReadMemo()
 			if err != nil {
+				polecat.InvalidatePass()
 				return err
+			}
+			if result != nil && result.PolecatName != "" {
+				polecat.InvalidatePassPolecatAllRigs(result.PolecatName)
+			} else {
+				polecat.InvalidatePass()
 			}
 			// Track side effects here (Execute runs exactly once, never retried).
 			if result != nil && result.PolecatName != "" {
@@ -882,6 +907,9 @@ func beadsForContextRecord(rec slingContextRecord) *beads.Beads {
 // cleanupStaleContexts closes invalid and stale sling context beads.
 // Called explicitly before the dispatch cycle to separate cleanup from querying.
 func cleanupStaleContexts(townRoot string) error {
+	// kasb-fxi7k: cleanup writes fields derived from what it reads, so it
+	// reads live rather than from the pass memo.
+	beads.InvalidateReadMemo()
 	contexts, err := listAllSlingContextRecords(townRoot)
 	if err != nil {
 		return err

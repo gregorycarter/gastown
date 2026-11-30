@@ -75,7 +75,8 @@ func (b *Beads) CreateSlingContext(workBeadTitle, workBeadID string, fields *cap
 // FindOpenSlingContext finds an open sling context for the given work bead ID.
 // Used for idempotency checks. Returns (nil, nil, nil) if none found.
 func (b *Beads) FindOpenSlingContext(workBeadID string) (*Issue, *capacity.SlingContextFields, error) {
-	contexts, err := b.ListOpenSlingContexts()
+	// The duplicate-enqueue guard reads live, never from the pass memo.
+	contexts, err := b.listOpenSlingContextsLive()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -91,7 +92,13 @@ func (b *Beads) FindOpenSlingContext(workBeadID string) (*Issue, *capacity.Sling
 }
 
 // ListOpenSlingContexts returns all open sling context beads.
+// Inside a scheduler pass the listing is memoised per database until this
+// process writes to beads (kasb-fxi7k).
 func (b *Beads) ListOpenSlingContexts() ([]*Issue, error) {
+	return memoisedIssues("open-sling-contexts\x00"+b.getResolvedBeadsDir(), b.listOpenSlingContextsLive)
+}
+
+func (b *Beads) listOpenSlingContextsLive() ([]*Issue, error) {
 	return b.List(ListOptions{
 		Status:    "open",
 		Label:     capacity.LabelSlingContext,

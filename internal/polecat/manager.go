@@ -2279,6 +2279,19 @@ func (m *Manager) List() ([]*Polecat, error) {
 		names = append(names, entry.Name())
 	}
 
+	// kasb-fxi7k: inside a scheduler pass, reuse entries loaded earlier in the
+	// pass; a sling invalidates the polecat it changed.
+	if pass := currentPass(); pass != nil {
+		results := pass.rig(m.rig.Path).cachedList(names, m.Get)
+		polecats := make([]*Polecat, 0, len(results))
+		for _, p := range results {
+			if p != nil {
+				polecats = append(polecats, p)
+			}
+		}
+		return polecats, nil
+	}
+
 	// Load all polecats in parallel — each loadFromBeads call involves
 	// multiple bd/git subprocess calls that are independent per polecat.
 	results := make([]*Polecat, len(names))
@@ -2314,12 +2327,52 @@ func (m *Manager) FindIdlePolecat() (*Polecat, error) {
 	if err != nil {
 		return nil, err
 	}
+	var candidates []*Polecat
 	for _, p := range polecats {
-		if reusablePoolState(p.State) && (p.State != StateDone || m.brokenIdleReclaimSessionBlocker(p.Name) == "") && m.reuseDecisionForPolecat(p.Name, p.State).Reusable {
-			return p, nil
+		if reusablePoolState(p.State) {
+			candidates = append(candidates, p)
+		}
+	}
+	// kasb-fxi7k: screen candidates concurrently, in bounded chunks, and
+	// return the first reusable one in directory order (the order the serial
+	// walk used). The screen reads one merge-request listing and one remote
+	// ls-remote per pass instead of one per polecat. It is only a screen:
+	// ReuseIdlePolecat re-decides from fresh state under the polecat lock.
+	screen := m.newScreenCache()
+	for start := 0; start < len(candidates); start += reuseScreenConcurrency {
+		end := min(start+reuseScreenConcurrency, len(candidates))
+		chunk := candidates[start:end]
+		ok := make([]bool, len(chunk))
+		var wg sync.WaitGroup
+		for i, p := range chunk {
+			wg.Add(1)
+			go func(i int, p *Polecat) {
+				defer wg.Done()
+				ok[i] = m.screenReusable(screen, p)
+			}(i, p)
+		}
+		wg.Wait()
+		for i, p := range chunk {
+			if ok[i] {
+				return p, nil
+			}
 		}
 	}
 	return nil, nil
+}
+
+// reuseScreenConcurrency bounds parallel reuse screens. Each screen runs a
+// handful of bd and git subprocesses; four keeps Dolt connection use modest.
+const reuseScreenConcurrency = 4
+
+func (m *Manager) screenReusable(screen *screenCache, p *Polecat) bool {
+	if v, ok := screen.verdict(p.Name, p.State); ok {
+		return v.reusable
+	}
+	reusable := (p.State != StateDone || m.brokenIdleReclaimSessionBlocker(p.Name) == "") &&
+		DecideWorkstate(m.workstateInput(p.Name, p.State, "", screen)).Reusable
+	screen.storeVerdict(p.Name, p.State, screenResult{reusable: reusable})
+	return reusable
 }
 
 // ReuseDecisionForPolecat exposes the same reuse verdict used by FindIdlePolecat
@@ -2340,6 +2393,12 @@ func (m *Manager) reuseDecisionForPolecat(name string, state State) SlotReuseDec
 }
 
 func (m *Manager) workstateInputForPolecat(name string, state State, issue string) WorkstateInput {
+	return m.workstateInput(name, state, issue, nil)
+}
+
+// workstateInput builds the reuse/recovery input. screen is nil for every
+// decision that acts (live reads); FindIdlePolecat passes its screen cache.
+func (m *Manager) workstateInput(name string, state State, issue string, screen *screenCache) WorkstateInput {
 	input := WorkstateInput{State: state, CleanupStatus: CleanupUnknown}
 	if m.tmux != nil {
 		sessionName := session.PolecatSessionName(session.PrefixFor(m.rig.Name), name)
@@ -2388,13 +2447,16 @@ func (m *Manager) workstateInputForPolecat(name string, state State, issue strin
 	}
 	clonePath := m.clonePath(name)
 	g := git.NewGit(clonePath)
+	if screen != nil {
+		g = g.WithRemoteTipLookup(screen.remoteTipLookup(g))
+	}
 	branch, branchErr := g.CurrentBranch()
 	if branchErr != nil {
 		input.GitCheckFailed = true
 	} else {
 		input.Branch = branch
 	}
-	targetRefs, targetRefLookupFailed := m.reuseTargetRefs(fields, branch)
+	targetRefs, targetRefLookupFailed := m.reuseTargetRefs(fields, branch, screen)
 	if targetRefLookupFailed {
 		input.MQLookupFailed = true
 	}
@@ -2536,7 +2598,7 @@ func hasSubmittableWorkForWorkstate(worktreePath string, targetRefs []string) bo
 	return err == nil && status.UnpreservedPatchCount > 0
 }
 
-func (m *Manager) reuseTargetRefs(fields *beads.AgentFields, branch string) ([]string, bool) {
+func (m *Manager) reuseTargetRefs(fields *beads.AgentFields, branch string, screen *screenCache) ([]string, bool) {
 	if fields == nil {
 		return nil, false
 	}
@@ -2552,7 +2614,11 @@ func (m *Manager) reuseTargetRefs(fields *beads.AgentFields, branch string) ([]s
 		}
 	}
 	if branch != "" {
-		if issue, err := m.beads.FindMRForBranchAny(branch); err == nil {
+		findMR := m.beads.FindMRForBranchAny
+		if screen != nil {
+			findMR = func(b string) (*beads.Issue, error) { return screen.findMRForBranchAny(m.beads, b) }
+		}
+		if issue, err := findMR(branch); err == nil {
 			if mrFields := beads.ParseMRFields(issue); mrFields != nil && mrFields.Target != "" {
 				refs = append(refs, mrFields.Target)
 			}

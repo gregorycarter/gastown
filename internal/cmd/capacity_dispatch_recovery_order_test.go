@@ -4,6 +4,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/steveyegge/gastown/internal/beads"
+	"github.com/steveyegge/gastown/internal/polecat"
 	"github.com/steveyegge/gastown/internal/scheduler/capacity"
 )
 
@@ -23,8 +25,18 @@ func TestDaemonRecoveryWalkOrdering(t *testing.T) {
 	})
 
 	var trace []string
-	runDaemonRecoveryWalkFn = func(string) { trace = append(trace, "walk") }
+	// kasb-fxi7k: the per-pass read caches are on for the dispatch and off
+	// for the recovery walk, which must read live state.
+	runDaemonRecoveryWalkFn = func(string) {
+		if polecat.PassActive() || beads.ReadMemoActive() {
+			t.Errorf("recovery walk ran with pass caches on")
+		}
+		trace = append(trace, "walk")
+	}
 	dispatchQueuedPlanFn = func(string, string, int, func(capacity.PendingBead) bool) (int, error) {
+		if !polecat.PassActive() || !beads.ReadMemoActive() {
+			t.Errorf("dispatch ran without pass caches")
+		}
 		trace = append(trace, "dispatch")
 		return 0, nil
 	}

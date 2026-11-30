@@ -257,6 +257,9 @@ func SpawnPolecatForSling(rigName string, opts SlingSpawnOptions) (spawned *Spaw
 		}
 		reuseOK := false
 		if _, err := polecatMgr.ReuseIdlePolecat(polecatName, addOpts); err != nil {
+			// kasb-fxi7k: the screen picked it but the live gate said no; do
+			// not pick it again in this scheduler pass.
+			polecat.MarkPassReuseRefused(r.Path, polecatName)
 			if errors.Is(err, polecat.ErrPolecatNeedsRecovery) {
 				fmt.Printf("  Idle polecat %s needs recovery before reuse: %v; allocating new...\n", polecatName, err)
 			} else {
