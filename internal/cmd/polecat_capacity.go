@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -42,11 +43,32 @@ type polecatCapacitySnapshot struct {
 	Reservations    int `json:"reservations"`
 	Free            int `json:"free"`
 	ActiveSessions  int `json:"active_sessions"`
-	// PendingMRByRig counts, per rig, polecats holding an unlanded merge
-	// request (agent active_mr set; the refinery clears it when the MR
-	// reaches a terminal state). This is the scheduler's WIP-cap input.
+	// PendingMRByRig counts, per rig, polecats whose active_mr is
+	// lander-eligible: open, with no staging-hold, needs-* or landed-unproven
+	// label (hq-6mwqq0). This is the scheduler's WIP-cap input. An MR whose
+	// status cannot be read counts here, as it did before the change.
 	PendingMRByRig map[string]int `json:"pending_mr_by_rig,omitempty"`
-	capacityUsed   int
+	// OpenMRByRig counts, per rig, polecats whose active_mr is not closed,
+	// held MRs included. It feeds the WIP backstop (max_open_mrs).
+	OpenMRByRig  map[string]int `json:"open_mr_by_rig,omitempty"`
+	capacityUsed int
+}
+
+// wipRigs returns every rig that has a pending or open MR, sorted.
+func (s polecatCapacitySnapshot) wipRigs() []string {
+	seen := map[string]bool{}
+	for rig := range s.PendingMRByRig {
+		seen[rig] = true
+	}
+	for rig := range s.OpenMRByRig {
+		seen[rig] = true
+	}
+	rigs := make([]string, 0, len(seen))
+	for rig := range seen {
+		rigs = append(rigs, rig)
+	}
+	sort.Strings(rigs)
+	return rigs
 }
 
 func (s polecatCapacitySnapshot) occupied() int {
@@ -78,6 +100,167 @@ func (s *polecatCapacitySnapshot) addRigPendingMR(rigName string) {
 		s.PendingMRByRig = make(map[string]int)
 	}
 	s.PendingMRByRig[rigName]++
+}
+
+func (s *polecatCapacitySnapshot) addRigOpenMR(rigName string) {
+	if s.OpenMRByRig == nil {
+		s.OpenMRByRig = make(map[string]int)
+	}
+	s.OpenMRByRig[rigName]++
+}
+
+// activeMRWIPClass is how one polecat's active_mr counts toward the WIP cap.
+type activeMRWIPClass int
+
+const (
+	activeMRLanderEligible activeMRWIPClass = iota // counts toward the cap and the backstop
+	activeMRHeld                                   // counts toward the backstop only
+	activeMRTerminal                               // counts toward neither
+)
+
+// classifyActiveMR decides how an MR counts toward the WIP cap (hq-6mwqq0).
+// A nil MR (status unreadable) or a blank status is lander-eligible, so a
+// lookup failure never loosens the cap. in_progress is an MR the lander has
+// claimed, so it stays eligible too.
+func classifyActiveMR(mr *beads.Issue) activeMRWIPClass {
+	if mr == nil {
+		return activeMRLanderEligible
+	}
+	switch strings.ToLower(strings.TrimSpace(mr.Status)) {
+	case "closed", "tombstone":
+		return activeMRTerminal
+	case "open", "in_progress", "":
+	default:
+		return activeMRHeld
+	}
+	for _, label := range mr.Labels {
+		if label == "staging-hold" || label == "landed-unproven" || strings.HasPrefix(label, "needs-") {
+			return activeMRHeld
+		}
+	}
+	return activeMRLanderEligible
+}
+
+// activeMRLookup is what one rig's MR lookup established: Found holds MRs
+// read; Missing holds MRs bd confirmed do not exist (closed MR wisps are
+// purged soon after closing). Any other ID is unread.
+type activeMRLookup struct {
+	Found   map[string]*beads.Issue
+	Missing map[string]bool
+}
+
+// countRigActiveMRs adds a rig's polecat MRs to the snapshot by class.
+// Confirmed-missing MRs count nowhere; unread ones count as lander-eligible.
+func (s *polecatCapacitySnapshot) countRigActiveMRs(rigName string, activeMRs []string, lookup activeMRLookup) {
+	for _, id := range activeMRs {
+		if lookup.Missing[id] {
+			continue
+		}
+		switch classifyActiveMR(lookup.Found[id]) {
+		case activeMRLanderEligible:
+			s.addRigPendingMR(rigName)
+			s.addRigOpenMR(rigName)
+		case activeMRHeld:
+			s.addRigOpenMR(rigName)
+		}
+	}
+}
+
+// queryActiveMRsFn runs one read-only SQL query in the rig's database and
+// returns its raw JSON rows. Injected for tests.
+var queryActiveMRsFn = func(b *beads.Beads, query string) ([]byte, error) {
+	return b.Run("sql", "--json", query)
+}
+
+// sqlSafeMRID admits only plain bead IDs into the lookup query. active_mr is
+// agent-written text, so anything else (quotes, backslashes, semicolons,
+// spaces) is never interpolated into SQL; such an ID stays unread and counts
+// as before.
+var sqlSafeMRID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// activeMRSQL selects id, status and labels for ids from both the wisps
+// table (MRs are wisps) and the issues table. Callers pass only IDs that
+// match sqlSafeMRID.
+func activeMRSQL(ids []string) string {
+	quoted := make([]string, len(ids))
+	for i, id := range ids {
+		quoted[i] = "'" + id + "'"
+	}
+	in := strings.Join(quoted, ",")
+	return "SELECT w.id, w.status, GROUP_CONCAT(l.label) AS labels_csv FROM wisps w " +
+		"LEFT JOIN wisp_labels l ON w.id = l.issue_id WHERE w.id IN (" + in + ") GROUP BY w.id, w.status " +
+		"UNION ALL SELECT i.id, i.status, GROUP_CONCAT(l.label) AS labels_csv FROM issues i " +
+		"LEFT JOIN labels l ON i.id = l.issue_id WHERE i.id IN (" + in + ") GROUP BY i.id, i.status"
+}
+
+// lookupActiveMRs reads a rig's MRs in one SQL query against the rig's own
+// database (hq-6mwqq0). Only a successful query is evidence: an ID it does
+// not return is confirmed missing (closed MR wisps are purged soon after
+// closing). Any error (timeout, "database not found", bad output) leaves
+// every ID unread, so the cap counts them as before. IDs that route to another
+// database (onRigDB false) are never looked up here and stay unread.
+func lookupActiveMRs(b *beads.Beads, ids []string, onRigDB func(id string) bool) activeMRLookup {
+	lookup := activeMRLookup{Found: map[string]*beads.Issue{}, Missing: map[string]bool{}}
+	var local []string
+	for _, id := range ids {
+		if sqlSafeMRID.MatchString(id) && (onRigDB == nil || onRigDB(id)) {
+			local = append(local, id)
+		}
+	}
+	if len(local) == 0 {
+		return lookup
+	}
+	out, err := queryActiveMRsFn(b, activeMRSQL(local))
+	if err != nil {
+		return lookup
+	}
+	var rows []struct {
+		ID        string  `json:"id"`
+		Status    string  `json:"status"`
+		LabelsCSV *string `json:"labels_csv"`
+	}
+	// Only a JSON array is evidence; empty output, null or an error object is not.
+	trimmed := strings.TrimSpace(string(out))
+	if !strings.HasPrefix(trimmed, "[") || json.Unmarshal([]byte(trimmed), &rows) != nil {
+		return lookup
+	}
+	for _, row := range rows {
+		issue := &beads.Issue{ID: row.ID, Status: row.Status}
+		if row.LabelsCSV != nil && *row.LabelsCSV != "" {
+			issue.Labels = strings.Split(*row.LabelsCSV, ",")
+		}
+		lookup.Found[row.ID] = issue
+	}
+	for _, id := range local {
+		if _, ok := lookup.Found[id]; !ok {
+			lookup.Missing[id] = true
+		}
+	}
+	return lookup
+}
+
+// mrOnRigDB reports whether id routes to the rig's own beads database, the
+// only database lookupActiveMRs queries. An ID whose route cannot be resolved
+// (no prefix, no route, routes unreadable) is not looked up, so it stays
+// unread and counts as before.
+func mrOnRigDB(townRoot, rigPath string) func(id string) bool {
+	rigDir := filepath.Clean(beads.ResolveBeadsDir(rigPath))
+	byPrefix := map[string]bool{}
+	return func(id string) bool {
+		prefix := beads.ExtractPrefix(id)
+		if prefix == "" {
+			return false
+		}
+		if onRig, ok := byPrefix[prefix]; ok {
+			return onRig
+		}
+		onRig := false
+		if target := beads.GetRigPathForPrefix(townRoot, prefix); target != "" {
+			onRig = filepath.Clean(beads.ResolveBeadsDir(target)) == rigDir
+		}
+		byPrefix[prefix] = onRig
+		return onRig
+	}
 }
 
 type polecatAdmissionReservation struct {
@@ -154,7 +337,9 @@ func acquirePolecatAdmission(townRoot, rigName, beadID, operation string) (*pole
 		return nil, polecatCapacitySnapshot{}, err
 	}
 
-	snapshot, err := polecatCapacitySnapshotForTownNoCleanup(townRoot)
+	// Admission only needs slot counts: never wait on MR lookups while
+	// holding the town admission lock (hq-6mwqq0 review).
+	snapshot, err := buildPolecatCapacitySnapshot(townRoot, false)
 	if err != nil {
 		return nil, polecatCapacitySnapshot{}, err
 	}
@@ -290,7 +475,16 @@ func polecatCapacitySnapshotForTown(townRoot string) (polecatCapacitySnapshot, e
 	return polecatCapacitySnapshotForTownNoCleanup(townRoot)
 }
 
+// polecatCapacitySnapshotForTownNoCleanup is the full snapshot, including the
+// per-rig WIP counts that need one MR lookup per rig with a WIP cap enabled.
 func polecatCapacitySnapshotForTownNoCleanup(townRoot string) (polecatCapacitySnapshot, error) {
+	return buildPolecatCapacitySnapshot(townRoot, true)
+}
+
+// buildPolecatCapacitySnapshot counts polecat slots. With classifyMRs it also
+// fills PendingMRByRig/OpenMRByRig; without it those stay empty, for callers
+// that only need slot counts.
+func buildPolecatCapacitySnapshot(townRoot string, classifyMRs bool) (polecatCapacitySnapshot, error) {
 	max, err := configuredSchedulerMaxPolecats(townRoot)
 	if err != nil {
 		return polecatCapacitySnapshot{}, err
@@ -312,6 +506,11 @@ func polecatCapacitySnapshotForTownNoCleanup(townRoot string) (polecatCapacitySn
 		return snapshot, fmt.Errorf("listing tmux sessions for polecat capacity: %w", err)
 	}
 	sessions := newPolecatSessionSet(sessionNames)
+	var schedulerCfg *capacity.SchedulerConfig
+	if classifyMRs {
+		// Unreadable config: no lookups, so every MR counts as before.
+		schedulerCfg, _ = loadSchedulerConfig(townRoot)
+	}
 	var agents map[string]*beads.Issue
 	for rigName := range rigsConfig.Rigs {
 		rigPath := filepath.Join(townRoot, rigName)
@@ -344,12 +543,30 @@ func polecatCapacitySnapshotForTownNoCleanup(townRoot string) (polecatCapacitySn
 			return snapshot, fmt.Errorf("listing active polecat work for %s capacity: %w", rigName, err)
 		}
 		prefix := beads.GetPrefixForRig(townRoot, rigName)
+		var activeMRs, lookupIDs []string
+		seenMR := map[string]bool{}
 		for _, name := range polecatNames {
 			agentID := beads.PolecatBeadIDWithPrefix(prefix, rigName, name)
 			issue := agents[agentID]
 			fields := parsePolecatAgentFields(issue)
-			applyAgentFieldsToCapacitySnapshot(&snapshot, rigName, name, fields, activeWork[name], sessions)
+			if mr := applyAgentFieldsToCapacitySnapshot(&snapshot, rigName, name, fields, activeWork[name], sessions); mr != "" {
+				activeMRs = append(activeMRs, mr)
+				if !seenMR[mr] {
+					seenMR[mr] = true
+					lookupIDs = append(lookupIDs, mr)
+				}
+			}
 		}
+		if !classifyMRs {
+			continue
+		}
+		var lookup activeMRLookup
+		// Only look MRs up where the rig's WIP cap is on; elsewhere every MR
+		// counts as before (the status line shows the cap as off).
+		if len(lookupIDs) > 0 && schedulerCfg != nil && schedulerCfg.GetMaxPendingMRs(rigName) > 0 {
+			lookup = lookupActiveMRs(rigBeads, lookupIDs, mrOnRigDB(townRoot, rigPath))
+		}
+		snapshot.countRigActiveMRs(rigName, activeMRs, lookup)
 	}
 
 	reservations, err := readPolecatAdmissionReservations(townRoot)
@@ -384,12 +601,13 @@ func listPolecatDirectoryNames(rigPath string) ([]string, error) {
 	return names, nil
 }
 
-func applyAgentFieldsToCapacitySnapshot(snapshot *polecatCapacitySnapshot, rigName, polecatName string, fields *beads.AgentFields, activeWork *beads.Issue, sessions polecatSessionSet) {
+// applyAgentFieldsToCapacitySnapshot counts the polecat's slot and returns its
+// active_mr (or ""). The caller classifies MRs per rig in one batched lookup
+// (countRigActiveMRs).
+func applyAgentFieldsToCapacitySnapshot(snapshot *polecatCapacitySnapshot, rigName, polecatName string, fields *beads.AgentFields, activeWork *beads.Issue, sessions polecatSessionSet) string {
 	item := buildPolecatInventoryItem(rigName, polecatName, fields, activeWork, sessions)
 	applyWorkstateDispositionToCapacitySnapshot(snapshot, item.State, item.Disposition)
-	if item.ActiveMR != "" {
-		snapshot.addRigPendingMR(rigName)
-	}
+	return item.ActiveMR
 }
 
 func applyWorkstateDispositionToCapacitySnapshot(snapshot *polecatCapacitySnapshot, state polecat.State, disposition polecat.WorkstateDisposition) {

@@ -167,6 +167,8 @@ func loadSchedulerConfig(townRoot string) (*capacity.SchedulerConfig, error) {
 func schedulerWIPCap(cfg *capacity.SchedulerConfig, snapshot polecatCapacitySnapshot) capacity.WIPCap {
 	return capacity.WIPCap{
 		PendingMRs:   snapshot.PendingMRByRig,
+		OpenMRs:      snapshot.OpenMRByRig,
+		Backstop:     cfg.GetMaxOpenMRs,
 		Limit:        cfg.GetMaxPendingMRs,
 		ExemptLabels: cfg.GetWIPCapExemptLabels(),
 	}
@@ -278,9 +280,12 @@ func buildSchedulerDispatchPlan(townRoot string, batchOverride int, cleanup bool
 		pruneStaleHoldOverrides(assessments)
 	}
 
-	snapshot, err := polecatCapacitySnapshotForTownNoCleanup(townRoot)
+	// One snapshot either way: it now carries an MR lookup per WIP-capped rig.
+	var snapshot polecatCapacitySnapshot
 	if cleanup {
 		snapshot, err = polecatCapacitySnapshotForTown(townRoot)
+	} else {
+		snapshot, err = polecatCapacitySnapshotForTownNoCleanup(townRoot)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("loading polecat capacity: %w", err)

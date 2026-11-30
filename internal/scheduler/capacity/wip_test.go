@@ -128,6 +128,62 @@ func TestGetMaxPendingMRs(t *testing.T) {
 	}
 }
 
+// hq-6mwqq0: held MRs no longer count toward the cap, but a backstop on all
+// open MRs still defers new work; it is off where the cap itself is off.
+func TestWIPCapBackstopOnOpenMRs(t *testing.T) {
+	mk := func(pending, open, limit, backstop int) WIPCap {
+		w := wipTestCap(pending, limit)
+		w.OpenMRs = map[string]int{"hisn": open}
+		w.Backstop = func(string) int { return backstop }
+		return w
+	}
+	if r := mk(3, 18, 20, 30).RigReason("hisn"); r != "" {
+		t.Fatalf("3 eligible / 18 open under 20/30 must dispatch, got %q", r)
+	}
+	if r := mk(3, 30, 20, 30).RigReason("hisn"); r != WIPBackstopReason(30, 30) {
+		t.Fatalf("open at the backstop must defer, got %q", r)
+	}
+	if r := mk(20, 25, 20, 30).RigReason("hisn"); r != WIPCapReason(20, 20) {
+		t.Fatalf("eligible at the cap reports the cap reason, got %q", r)
+	}
+	if r := mk(3, 99, 0, 30).RigReason("hisn"); r != "" {
+		t.Fatalf("cap off must disable the backstop too, got %q", r)
+	}
+	if r := mk(3, 99, 20, 0).RigReason("hisn"); r != "" {
+		t.Fatalf("backstop 0 disables it, got %q", r)
+	}
+	noBackstop := wipTestCap(3, 20)
+	noBackstop.OpenMRs = map[string]int{"hisn": 99}
+	if r := noBackstop.RigReason("hisn"); r != "" {
+		t.Fatalf("nil backstop must be ignored, got %q", r)
+	}
+	plan, deferred := PlanDispatchWithWIPCap(4, 4, []PendingBead{newWork("hisn-a")}, mk(0, 31, 20, 30))
+	if len(plan.ToDispatch) != 0 || len(deferred) != 1 || deferred[0].Kind != DeferralWIPCap {
+		t.Fatalf("backstop must defer new work: plan=%+v deferred=%+v", plan, deferred)
+	}
+	if got := WIPBackstopReason(31, 30); got != "wip-cap: 31 open MRs >= backstop 30" {
+		t.Fatalf("backstop reason format = %q", got)
+	}
+}
+
+func TestGetMaxOpenMRs(t *testing.T) {
+	var nilCfg *SchedulerConfig
+	if got := nilCfg.GetMaxOpenMRs("x"); got != 30 {
+		t.Fatalf("default = %d, want 30", got)
+	}
+	var cfg SchedulerConfig
+	if err := json.Unmarshal([]byte(`{"max_open_mrs": 25}`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.GetMaxOpenMRs("x"); got != 25 {
+		t.Fatalf("configured = %d, want 25", got)
+	}
+	neg := -1
+	if got := (&SchedulerConfig{MaxOpenMRs: &neg}).GetMaxOpenMRs("x"); got != 0 {
+		t.Fatalf("negative clamps to 0, got %d", got)
+	}
+}
+
 func readyQueue(ids ...string) []PendingBead {
 	var out []PendingBead
 	for _, id := range ids {

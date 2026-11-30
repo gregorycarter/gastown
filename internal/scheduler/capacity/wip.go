@@ -10,10 +10,17 @@ import (
 // that rig is deferred; work that drains the pile (same-worker MR/dependency
 // recovery), P0 beads and landing-unblocking labels still dispatch.
 type WIPCap struct {
-	// PendingMRs is the number of polecats per rig holding an unlanded MR.
+	// PendingMRs is the number of polecats per rig holding a lander-eligible
+	// MR (open, not held by staging-hold, needs-* or landed-unproven).
 	PendingMRs map[string]int
 	// Limit returns the cap for a rig; <= 0 disables it for that rig.
 	Limit func(rig string) int
+	// OpenMRs is the number of polecats per rig holding any MR that is not
+	// closed, held ones included (hq-6mwqq0).
+	OpenMRs map[string]int
+	// Backstop returns the cap on OpenMRs; <= 0 (or nil) disables it. It only
+	// applies where Limit is enabled for the rig.
+	Backstop func(rig string) int
 	// ExemptLabels are work-bead labels that bypass the cap.
 	ExemptLabels []string
 }
@@ -51,11 +58,23 @@ func (w WIPCap) RigReason(rig string) string {
 	if limit <= 0 {
 		return ""
 	}
-	pending := w.PendingMRs[rig]
-	if pending < limit {
-		return ""
+	if pending := w.PendingMRs[rig]; pending >= limit {
+		return WIPCapReason(pending, limit)
 	}
-	return WIPCapReason(pending, limit)
+	if w.Backstop != nil {
+		if backstop := w.Backstop(rig); backstop > 0 {
+			if open := w.OpenMRs[rig]; open >= backstop {
+				return WIPBackstopReason(open, backstop)
+			}
+		}
+	}
+	return ""
+}
+
+// WIPBackstopReason renders the deferral reason for a rig at its open-MR
+// backstop.
+func WIPBackstopReason(open, backstop int) string {
+	return fmt.Sprintf("wip-cap: %d open MRs >= backstop %d", open, backstop)
 }
 
 // WIPCapExempt reports whether b may dispatch even when its rig is at the cap,

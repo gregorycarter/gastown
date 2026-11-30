@@ -68,6 +68,14 @@ type SchedulerConfig struct {
 	// (rig name -> limit; 0 disables the cap for that rig).
 	MaxPendingMRsByRig map[string]int `json:"max_pending_mrs_by_rig,omitempty"`
 
+	// MaxOpenMRs is the hard backstop behind MaxPendingMRs (hq-6mwqq0). The
+	// pending-MR cap counts only lander-eligible MRs (open, with no
+	// staging-hold, needs-* or landed-unproven label); this cap counts every
+	// polecat MR that is not closed, held ones included, so held work cannot
+	// pile up without bound. nil/absent = default (30); 0 disables it. It
+	// applies only where the rig's pending-MR cap is enabled.
+	MaxOpenMRs *int `json:"max_open_mrs,omitempty"`
+
 	// WIPCapExemptLabels are work-bead labels that bypass the WIP cap because
 	// the work unblocks landing. nil means "use the defaults"; an explicitly
 	// empty JSON array exempts nothing by label.
@@ -102,6 +110,20 @@ func (c *SchedulerConfig) GetMaxPendingMRs(rig string) int {
 		return 0
 	}
 	return limit
+}
+
+// DefaultMaxOpenMRs is the default backstop on all not-closed polecat MRs.
+const DefaultMaxOpenMRs = 30
+
+// GetMaxOpenMRs returns the all-open-MRs backstop; <= 0 disables it.
+func (c *SchedulerConfig) GetMaxOpenMRs(string) int {
+	if c == nil || c.MaxOpenMRs == nil {
+		return DefaultMaxOpenMRs
+	}
+	if *c.MaxOpenMRs < 0 {
+		return 0
+	}
+	return *c.MaxOpenMRs
 }
 
 // GetWIPCapExemptLabels returns the WIP-cap label exemptions. An unset field

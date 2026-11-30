@@ -560,20 +560,77 @@ func TestStandaloneFormulaExistingPolecatNoopDoesNotRequireCapacity(t *testing.T
 func TestCapacitySnapshotCountsPendingMRsPerRig(t *testing.T) {
 	setupPolecatTestRegistry(t)
 	snapshot := polecatCapacitySnapshot{Max: 10}
-	// Two done polecats with open MRs in hisn, one idle polecat without an MR.
+	// Two done polecats with MRs in hisn, one idle polecat without an MR.
+	var hisnMRs []string
 	for _, name := range []string{"a", "b"} {
-		applyAgentFieldsToCapacitySnapshot(&snapshot, "hisn", name,
+		hisnMRs = append(hisnMRs, applyAgentFieldsToCapacitySnapshot(&snapshot, "hisn", name,
 			&beads.AgentFields{AgentState: string(beads.AgentStateDone), CleanupStatus: string(polecat.CleanupClean), ActiveMR: "hisn-wisp-mr-" + name},
-			nil, newPolecatSessionSet(nil))
+			nil, newPolecatSessionSet(nil)))
 	}
-	applyAgentFieldsToCapacitySnapshot(&snapshot, "hisn", "c",
+	if mr := applyAgentFieldsToCapacitySnapshot(&snapshot, "hisn", "c",
 		&beads.AgentFields{AgentState: string(beads.AgentStateIdle), CleanupStatus: string(polecat.CleanupClean)},
-		nil, newPolecatSessionSet(nil))
-	applyAgentFieldsToCapacitySnapshot(&snapshot, "gastown", "d",
+		nil, newPolecatSessionSet(nil)); mr != "" {
+		t.Fatalf("a polecat without active_mr returned %q", mr)
+	}
+	gtMR := applyAgentFieldsToCapacitySnapshot(&snapshot, "gastown", "d",
 		&beads.AgentFields{AgentState: string(beads.AgentStateDone), CleanupStatus: string(polecat.CleanupClean), ActiveMR: "gt-wisp-mr-d"},
 		nil, newPolecatSessionSet(nil))
+	// Unread statuses (nil lookup) count as lander-eligible: never looser than before.
+	snapshot.countRigActiveMRs("hisn", hisnMRs, activeMRLookup{})
+	snapshot.countRigActiveMRs("gastown", []string{gtMR}, activeMRLookup{})
 	if snapshot.PendingMRByRig["hisn"] != 2 || snapshot.PendingMRByRig["gastown"] != 1 {
 		t.Fatalf("per-rig pending MR counts = %v, want hisn=2 gastown=1", snapshot.PendingMRByRig)
+	}
+	if snapshot.OpenMRByRig["hisn"] != 2 || snapshot.OpenMRByRig["gastown"] != 1 {
+		t.Fatalf("per-rig open MR counts = %v, want hisn=2 gastown=1", snapshot.OpenMRByRig)
+	}
+}
+
+// hq-6mwqq0: only lander-eligible MRs count toward the WIP cap; held ones
+// count toward the backstop only; closed ones toward neither.
+func TestCountRigActiveMRsByClass(t *testing.T) {
+	mrs := map[string]*beads.Issue{
+		"k-open":       {ID: "k-open", Status: "open", Labels: []string{"gt:merge-request"}},
+		"k-open2":      {ID: "k-open2", Status: "open", Labels: []string{"gt:merge-request", "hold:other"}},
+		"k-staging":    {ID: "k-staging", Status: "blocked", Labels: []string{"gt:merge-request", "staging-hold"}},
+		"k-staging-op": {ID: "k-staging-op", Status: "open", Labels: []string{"staging-hold"}},
+		"k-repair":     {ID: "k-repair", Status: "open", Labels: []string{"needs-repair"}},
+		"k-rebase":     {ID: "k-rebase", Status: "open", Labels: []string{"needs-rebase"}},
+		"k-unproven":   {ID: "k-unproven", Status: "open", Labels: []string{"landed-unproven"}},
+		"k-blocked":    {ID: "k-blocked", Status: "blocked", Labels: []string{"gt:merge-request"}},
+		"k-closed":     {ID: "k-closed", Status: "closed", Labels: []string{"needs-repair"}},
+		"k-tomb":       {ID: "k-tomb", Status: "tombstone"},
+		"k-claimed":    {ID: "k-claimed", Status: "in_progress", Labels: []string{"gt:merge-request"}},
+		"k-blank":      {ID: "k-blank", Status: "", Labels: []string{"gt:merge-request"}},
+	}
+	ids := []string{"k-open", "k-open2", "k-staging", "k-staging-op", "k-repair", "k-rebase",
+		"k-unproven", "k-blocked", "k-closed", "k-tomb", "k-claimed", "k-blank", "k-unread", "k-purged"}
+	var snapshot polecatCapacitySnapshot
+	snapshot.countRigActiveMRs("kasb_core", ids, activeMRLookup{Found: mrs, Missing: map[string]bool{"k-purged": true}})
+	// eligible: k-open, k-open2, k-claimed, k-blank, k-unread (unread and blank are conservative)
+	// held: k-staging, k-staging-op, k-repair, k-rebase, k-unproven, k-blocked
+	// neither: k-closed, k-tomb, k-purged (confirmed missing)
+	if got := snapshot.PendingMRByRig["kasb_core"]; got != 5 {
+		t.Errorf("lander-eligible = %d, want 5", got)
+	}
+	if got := snapshot.OpenMRByRig["kasb_core"]; got != 11 {
+		t.Errorf("open incl. held = %d, want 11", got)
+	}
+	if rigs := snapshot.wipRigs(); len(rigs) != 1 || rigs[0] != "kasb_core" {
+		t.Errorf("wipRigs = %v", rigs)
+	}
+
+	// A rig whose MRs are all held still shows up, so its backstop is checked.
+	var heldOnly polecatCapacitySnapshot
+	heldOnly.countRigActiveMRs("hisn", []string{"k-staging"}, activeMRLookup{Found: mrs})
+	if heldOnly.PendingMRByRig["hisn"] != 0 || heldOnly.OpenMRByRig["hisn"] != 1 {
+		t.Fatalf("held-only rig = %+v", heldOnly)
+	}
+	cfg := capacity.DefaultSchedulerConfig()
+	backstopOne := 1
+	cfg.MaxOpenMRs = &backstopOne
+	if capped := wipCappedRigs(schedulerWIPCap(cfg, heldOnly), heldOnly); capped["hisn"] == "" {
+		t.Fatalf("a held-only rig at its backstop must be capped: %v", capped)
 	}
 }
 
@@ -657,5 +714,90 @@ func TestSchedulerRespawnHoldSkipsLimitedFreshWorkOnly(t *testing.T) {
 	respawnErr := fmt.Errorf("respawn limit reached for hisn-0xhy (3 attempts). This bead keeps failing")
 	if !isDispatchDeferral(respawnErr) || isDispatchDeferral(errors.New("formula failed")) {
 		t.Fatal("only respawn-limit errors are dispatch deferrals")
+	}
+}
+
+// hq-6mwqq0 review: only a successful SQL query proves an MR missing (closed
+// MR wisps are purged); any failure leaves every MR unread, counted as before.
+func TestLookupActiveMRsMissingVersusUnread(t *testing.T) {
+	orig := queryActiveMRsFn
+	t.Cleanup(func() { queryActiveMRsFn = orig })
+	var queried string
+	queryActiveMRsFn = func(_ *beads.Beads, query string) ([]byte, error) {
+		queried = query
+		return []byte(`[{"id":"k-a","status":"open","labels_csv":"gt:merge-request"},
+			{"id":"k-h","status":"blocked","labels_csv":"gt:merge-request,staging-hold"},
+			{"id":"k-n","status":"open","labels_csv":null}]`), nil
+	}
+	onRig := func(id string) bool { return id != "other-x" }
+	got := lookupActiveMRs(nil, []string{"k-a", "k-h", "k-n", "k-gone", "other-x"}, onRig)
+	if got.Found["k-a"] == nil || got.Found["k-h"].Labels[1] != "staging-hold" || len(got.Found["k-n"].Labels) != 0 {
+		t.Fatalf("rows not parsed: %+v", got.Found)
+	}
+	if !got.Missing["k-gone"] || got.Missing["other-x"] || got.Found["other-x"] != nil {
+		t.Fatalf("missing must be only the unreturned rig-local ID: %+v", got)
+	}
+	if strings.Contains(queried, "other-x") || !strings.Contains(queried, "'k-gone'") {
+		t.Fatalf("query must cover exactly the rig-local IDs: %s", queried)
+	}
+	var snapshot polecatCapacitySnapshot
+	snapshot.countRigActiveMRs("kasb_core", []string{"k-a", "k-h", "k-n", "k-gone", "other-x"}, got)
+	// eligible: k-a, k-n, other-x (unread); held: k-h; neither: k-gone
+	if snapshot.PendingMRByRig["kasb_core"] != 3 || snapshot.OpenMRByRig["kasb_core"] != 4 {
+		t.Fatalf("counts: %+v", snapshot)
+	}
+
+	for name, fake := range map[string]func(*beads.Beads, string) ([]byte, error){
+		"error":        func(*beads.Beads, string) ([]byte, error) { return nil, beads.ErrNotFound },
+		"empty output": func(*beads.Beads, string) ([]byte, error) { return []byte("  "), nil },
+		"bad json":     func(*beads.Beads, string) ([]byte, error) { return []byte("Error: database not found"), nil },
+		"null":         func(*beads.Beads, string) ([]byte, error) { return []byte("null"), nil },
+		"error object": func(*beads.Beads, string) ([]byte, error) { return []byte(`{"error":"boom"}`), nil },
+	} {
+		queryActiveMRsFn = fake
+		got := lookupActiveMRs(nil, []string{"k-a", "k-gone"}, onRig)
+		if len(got.Missing) != 0 || len(got.Found) != 0 {
+			t.Errorf("%s: nothing may be proven missing or found: %+v", name, got)
+		}
+	}
+	queryActiveMRsFn = func(*beads.Beads, string) ([]byte, error) { return []byte("[]"), nil }
+	if got := lookupActiveMRs(nil, []string{"k-gone"}, onRig); !got.Missing["k-gone"] {
+		t.Fatalf("an empty successful result proves absence: %+v", got)
+	}
+	queryActiveMRsFn = func(*beads.Beads, string) ([]byte, error) {
+		t.Fatal("no query when no ID is rig-local")
+		return nil, nil
+	}
+	if got := lookupActiveMRs(nil, []string{"other-x"}, onRig); len(got.Missing)+len(got.Found) != 0 {
+		t.Fatalf("other-database IDs stay unread: %+v", got)
+	}
+}
+
+// hq-6mwqq0 review: active_mr is agent-written, so only plain IDs may reach SQL.
+func TestLookupActiveMRsNeverInterpolatesUnsafeIDs(t *testing.T) {
+	orig := queryActiveMRsFn
+	t.Cleanup(func() { queryActiveMRsFn = orig })
+	var queried string
+	queryActiveMRsFn = func(_ *beads.Beads, query string) ([]byte, error) {
+		queried = query
+		return []byte("[]"), nil
+	}
+	unsafe := []string{`k-a\`, "k-b'", "x) OR 1=1; DELETE FROM wisps; -- ", "k c", "", "-k"}
+	got := lookupActiveMRs(nil, append([]string{"kasb-wisp-ok.1_2"}, unsafe...), nil)
+	if !got.Missing["kasb-wisp-ok.1_2"] {
+		t.Fatalf("a plain ID must be looked up: %+v", got)
+	}
+	for _, id := range unsafe {
+		if got.Missing[id] || got.Found[id] != nil {
+			t.Errorf("unsafe ID %q must stay unread: %+v", id, got)
+		}
+	}
+	for _, bad := range []string{"\\", "DELETE", ";", "k-b'"} {
+		if strings.Contains(queried, bad) {
+			t.Fatalf("query contains %q: %s", bad, queried)
+		}
+	}
+	if !strings.Contains(queried, "IN ('kasb-wisp-ok.1_2')") || strings.Count(queried, "IN (") != 2 {
+		t.Fatalf("query = %s", queried)
 	}
 }

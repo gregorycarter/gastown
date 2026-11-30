@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -234,19 +233,19 @@ func runSchedulerStatus(cmd *cobra.Command, args []string) error {
 	} else {
 		fmt.Printf("  Capacity:  direct dispatch (scheduler.max_polecats=%d)\n", capacitySnapshot.Max)
 	}
-	if len(capacitySnapshot.PendingMRByRig) > 0 {
-		rigs := make([]string, 0, len(capacitySnapshot.PendingMRByRig))
-		for rig := range capacitySnapshot.PendingMRByRig {
-			rigs = append(rigs, rig)
-		}
-		sort.Strings(rigs)
+	if rigs := capacitySnapshot.wipRigs(); len(rigs) > 0 {
 		for _, rig := range rigs {
 			limit := schedulerCfg.GetMaxPendingMRs(rig)
-			limitStr := "off"
+			limitStr, backstopStr := "off", "off"
 			if limit > 0 {
 				limitStr = strconv.Itoa(limit)
+				if backstop := schedulerCfg.GetMaxOpenMRs(rig); backstop > 0 {
+					backstopStr = strconv.Itoa(backstop)
+				}
 			}
-			line := fmt.Sprintf("  WIP %s: %d pending MR(s), cap %s", rig, capacitySnapshot.PendingMRByRig[rig], limitStr)
+			// Keeps the "WIP <rig>: N pending MR(s), cap N" prefix that patrol scripts parse.
+			line := fmt.Sprintf("  WIP %s: %d pending MR(s), cap %s (lander-eligible only); %d open incl. held, backstop %s",
+				rig, capacitySnapshot.PendingMRByRig[rig], limitStr, capacitySnapshot.OpenMRByRig[rig], backstopStr)
 			if reason, ok := wipCapped[rig]; ok {
 				line += " — " + style.Warning.Render("new work deferred ("+reason+")")
 			}
@@ -263,7 +262,7 @@ func runSchedulerStatus(cmd *cobra.Command, args []string) error {
 // wipCappedRigs returns rig -> wip-cap reason for every rig at its cap.
 func wipCappedRigs(wip capacity.WIPCap, snapshot polecatCapacitySnapshot) map[string]string {
 	capped := map[string]string{}
-	for rig := range snapshot.PendingMRByRig {
+	for _, rig := range snapshot.wipRigs() {
 		if reason := wip.RigReason(rig); reason != "" {
 			capped[rig] = reason
 		}
