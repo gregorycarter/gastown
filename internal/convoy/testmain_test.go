@@ -20,7 +20,7 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 
-	code := m.Run()
+	code := testutil.RunMainWithBeadsIsolation(m)
 
 	testutil.TerminateDoltContainer()
 	os.Exit(code)

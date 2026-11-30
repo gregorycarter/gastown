@@ -4,11 +4,14 @@ package testutil
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -31,13 +34,72 @@ var (
 	dockerAvail bool
 )
 
-// isDockerAvailable returns true if the Docker daemon is reachable.
-// The result is cached after the first call.
+// isDockerAvailable returns true if the Docker daemon is reachable and the
+// configured credential helper answers. The result is cached after the first
+// call.
+//
+// hq-zrhgx4: a wedged docker-credential-desktop made every testcontainers
+// start hang until the package -timeout, and each attempt left a helper
+// process behind (24 on one host, 30 Nov 2026). Probing it with a short
+// deadline, in its own process group that is killed on timeout, turns that
+// into a skip with no leftovers.
 func isDockerAvailable() bool {
 	dockerOnce.Do(func() {
-		dockerAvail = exec.Command("docker", "info").Run() == nil
+		if err := runBounded(10*time.Second, "docker", "info"); err != nil {
+			return
+		}
+		if store := dockerCredsStore(); store != "" {
+			if err := runBounded(5*time.Second, "docker-credential-"+store, "list"); err != nil {
+				fmt.Fprintf(os.Stderr, "testutil: docker credential helper %q did not answer (%v); treating Docker as unavailable\n", store, err)
+				return
+			}
+		}
+		dockerAvail = true
 	})
 	return dockerAvail
+}
+
+// runBounded runs a command in its own process group and kills the whole
+// group if it does not finish within timeout.
+func runBounded(timeout time.Duration, name string, args ...string) error {
+	cmd := exec.Command(name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(timeout):
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		<-done
+		return fmt.Errorf("timed out after %s", timeout)
+	}
+}
+
+// dockerCredsStore returns credsStore from the Docker client config, or "".
+func dockerCredsStore() string {
+	dir := os.Getenv("DOCKER_CONFIG")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return ""
+		}
+		dir = filepath.Join(home, ".docker")
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil {
+		return ""
+	}
+	var cfg struct {
+		CredsStore string `json:"credsStore"`
+	}
+	if json.Unmarshal(data, &cfg) != nil {
+		return ""
+	}
+	return strings.TrimSpace(cfg.CredsStore)
 }
 
 // isReaperRemovingErr returns true if the error is a transient "removing"

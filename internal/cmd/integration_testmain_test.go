@@ -27,7 +27,7 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 
-	code := m.Run()
+	code := testutil.RunMainWithBeadsIsolation(m)
 
 	// Clean up the shared Dolt container.
 	testutil.TerminateDoltContainer()

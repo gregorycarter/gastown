@@ -37,7 +37,7 @@ func TestMain(m *testing.M) {
 		tmux.SetDefaultSocket(tmuxSocket)
 	}
 
-	code := m.Run()
+	code := testutil.RunMainWithBeadsIsolation(m)
 
 	if tmuxSocket != "" {
 		_ = exec.Command("tmux", "-L", tmuxSocket, "kill-server").Run()

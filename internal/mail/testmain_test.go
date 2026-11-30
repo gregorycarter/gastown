@@ -8,7 +8,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	code := m.Run()
+	code := testutil.RunMainWithBeadsIsolation(m)
 	testutil.TerminateDoltContainer()
 	os.Exit(code)
 }
