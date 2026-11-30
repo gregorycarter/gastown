@@ -810,10 +810,11 @@ func (m *Manager) postMergeMR(b *beads.Beads, mr *MergeRequest) (*PostMergeResul
 
 	// Close the MR bead
 	closeResult, err := closeTerminalMR(b, mr.ID, terminalMRCloseOptions{
-		Reason:        string(CloseReasonMerged),
-		MergeCommit:   mr.MergeCommit,
-		AgentBeadHint: mr.AgentBead,
-		ExpectedMR:    mr,
+		Reason:           string(CloseReasonMerged),
+		MergeCommit:      mr.MergeCommit,
+		AgentBeadHint:    mr.AgentBead,
+		AcceptInProgress: true,
+		ExpectedMR:       mr,
 	})
 	if err != nil {
 		return result, fmt.Errorf("closing MR bead: %w", err)

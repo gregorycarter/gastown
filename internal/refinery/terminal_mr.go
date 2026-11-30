@@ -1,10 +1,10 @@
 package refinery
 
 import (
-	"time"
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/steveyegge/gastown/internal/beads"
 )
@@ -15,6 +15,11 @@ type terminalMRCloseOptions struct {
 	AgentBeadHint string
 	MissingOK     bool
 	ExpectedMR    *MergeRequest
+	// AcceptInProgress lets a verified post-merge close an MR the lander
+	// marked in_progress for its push (hq-d1ha3h: the mark keeps a racing
+	// resubmission from superseding a landing MR). Other closers leave an
+	// in_progress MR alone.
+	AcceptInProgress bool
 }
 
 type terminalMRCloseResult struct {
@@ -60,7 +65,7 @@ func closeTerminalMR(b *beads.Beads, mrID string, opts terminalMRCloseOptions) (
 
 	status := beads.IssueStatus(strings.TrimSpace(issue.Status))
 	switch {
-	case status == beads.StatusOpen:
+	case status == beads.StatusOpen || (opts.AcceptInProgress && status == beads.StatusInProgress):
 		if opts.MergeCommit != "" {
 			fields.MergeCommit = opts.MergeCommit
 		}
