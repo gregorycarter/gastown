@@ -1672,7 +1672,9 @@ func listAllSlingContextRecords(townRoot string) ([]slingContextRecord, error) {
 	return records, nil
 }
 
-type blockedWorkQuery func(beadsDir string, groupedIDs []string) ([]byte, error)
+// blockedWorkQuery runs bd blocked for one database, scoped to scopeIDs: all queued IDs
+// (kasb-uf8jk), not only those routed to beadsDir.
+type blockedWorkQuery func(beadsDir string, scopeIDs []string) ([]byte, error)
 
 // rigParkedOrDockedFn reports whether a rig takes no work. Injected for tests.
 var rigParkedOrDockedFn = IsRigParkedOrDocked
@@ -1796,6 +1798,18 @@ func listBlockedWorkBeadBlockersAndSourcesWithRunner(townRoot string, workBeadID
 		beadsDirs = append(beadsDirs, beadsDir)
 	}
 	sort.Strings(beadsDirs)
+	// Every scanned database is asked about ALL queued IDs, not only those routed to it:
+	// a bead found through the routed fallback can live in another database, and the old
+	// whole-database scan caught it there. With --id this stays a cheap, scoped query, and
+	// the result over the queued IDs is exactly what the full scans gave (kasb-uf8jk review).
+	allIDs := make([]string, 0, len(workBeadIDs))
+	seenID := make(map[string]bool, len(workBeadIDs))
+	for _, id := range workBeadIDs {
+		if id != "" && !seenID[id] {
+			seenID[id] = true
+			allIDs = append(allIDs, id)
+		}
+	}
 	outs := make([][]byte, len(beadsDirs))
 	errs := make([]error, len(beadsDirs))
 	var wg sync.WaitGroup
@@ -1806,7 +1820,7 @@ func listBlockedWorkBeadBlockersAndSourcesWithRunner(townRoot string, workBeadID
 		go func(i int, beadsDir string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			outs[i], errs[i] = query(beadsDir, idsByBeadsDir[beadsDir])
+			outs[i], errs[i] = query(beadsDir, allIDs)
 		}(i, beadsDir)
 	}
 	wg.Wait()

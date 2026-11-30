@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -212,7 +213,9 @@ func TestBlockedQueriesRunConcurrentlyCappedAndDeterministic(t *testing.T) {
 
 	var mu sync.Mutex
 	inFlight, maxInFlight := 0, 0
-	query := func(_ string, grouped []string) ([]byte, error) {
+	query := func(beadsDir string, _ []string) ([]byte, error) {
+		// Each database now gets all queued IDs (kasb-uf8jk); derive its own ID from the directory.
+		own := "r" + strings.TrimPrefix(filepath.Base(filepath.Dir(beadsDir)), "rig") + "-a"
 		mu.Lock()
 		inFlight++
 		if inFlight > maxInFlight {
@@ -225,7 +228,7 @@ func TestBlockedQueriesRunConcurrentlyCappedAndDeterministic(t *testing.T) {
 		mu.Unlock()
 		// Every database reports the same shared bead with a different
 		// blocker; the merged answer must be stable across runs.
-		return []byte(fmt.Sprintf(`[{"id":"shared","blocked_by":[%q]},{"id":%q,"blocked_by":["x"]}]`, grouped[0], grouped[0])), nil
+		return []byte(fmt.Sprintf(`[{"id":"shared","blocked_by":[%q]},{"id":%q,"blocked_by":["x"]}]`, own, own)), nil
 	}
 	var first []string
 	for run := 0; run < 5; run++ {

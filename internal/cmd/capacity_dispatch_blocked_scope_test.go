@@ -2,8 +2,14 @@ package cmd
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
+	"slices"
+	"sync"
 	"testing"
+
+	"github.com/steveyegge/gastown/internal/beads"
 )
 
 // kasb-uf8jk: scheduler bd blocked queries are scoped to the queued IDs, except where the
@@ -49,5 +55,43 @@ func TestPreservedCountsIgnoreNonHisnEntries(t *testing.T) {
 	}
 	if got := preservedPrerequisiteCounts(blockers, sources); len(got) != 0 {
 		t.Fatalf("non-Hisn sources must not be counted, got %v", got)
+	}
+}
+
+// Review finding (kasb-uf8jk): a work bead that routes to one database but lives in another
+// was caught by the old whole-database scan of that other database. Every scanned database
+// now gets all queued IDs, so it is still caught.
+func TestBlockedQueryScopesEveryDatabaseToAllQueuedIDs(t *testing.T) {
+	townRoot := t.TempDir()
+	townBeadsDir := filepath.Join(townRoot, ".beads")
+	if err := os.MkdirAll(townBeadsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := beads.WriteRoutes(townBeadsDir, []beads.Route{{Prefix: "a-", Path: "rig-a"}, {Prefix: "b-", Path: "rig-b"}}); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	scopes := map[string][]string{}
+	query := func(beadsDir string, scopeIDs []string) ([]byte, error) {
+		rig := filepath.Base(filepath.Dir(beadsDir))
+		mu.Lock()
+		scopes[rig] = append([]string{}, scopeIDs...)
+		mu.Unlock()
+		if rig == "rig-b" && slices.Contains(scopeIDs, "a-x") {
+			return []byte(`[{"id":"a-x","blocked_by":["b-gate"]}]`), nil // a-x actually lives in rig-b
+		}
+		return []byte(`[]`), nil
+	}
+	blocked, unknown, err := listBlockedWorkBeadIDStatesWithRunner(townRoot, []string{"a-x", "b-y", "a-x"}, query)
+	if err != nil || len(unknown) != 0 {
+		t.Fatalf("err=%v unknown=%v", err, unknown)
+	}
+	if !blocked["a-x"] {
+		t.Fatalf("a-x is blocked in rig-b's database and must be reported blocked; scopes=%v", scopes)
+	}
+	for rig, ids := range scopes {
+		if !reflect.DeepEqual(ids, []string{"a-x", "b-y"}) {
+			t.Errorf("%s scoped to %v, want every queued ID once", rig, ids)
+		}
 	}
 }

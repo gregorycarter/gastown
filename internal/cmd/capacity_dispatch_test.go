@@ -106,8 +106,9 @@ func TestListBlockedWorkBeadIDStatesPartialFailureFailsClosedPerGroup(t *testing
 		t.Fatalf("write routes: %v", err)
 	}
 
-	blocked, unknown, err := listBlockedWorkBeadIDStatesWithRunner(townRoot, []string{"a-ready", "b-ready", "b-other"}, func(beadsDir string, groupedIDs []string) ([]byte, error) {
-		switch groupedIDs[0][:1] {
+	blocked, unknown, err := listBlockedWorkBeadIDStatesWithRunner(townRoot, []string{"a-ready", "b-ready", "b-other"}, func(beadsDir string, _ []string) ([]byte, error) {
+		// Each database now gets all queued IDs (kasb-uf8jk); tell them apart by directory.
+		switch filepath.Base(filepath.Dir(beadsDir))[len("rig-"):] {
 		case "a":
 			return []byte(`[{"id":"a-ready"}]`), nil
 		case "b":
