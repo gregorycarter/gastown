@@ -110,3 +110,72 @@ func TestSubmittedHeadOnTarget(t *testing.T) {
 		t.Fatalf("missing target: ok=%v err=%v, want an error", ok, err)
 	}
 }
+
+// hq-ftw90s.5 review cases: every one of these landings must read as landed.
+func TestSubmittedHeadOnTarget_LandingShapes(t *testing.T) {
+	g, in := headOnTargetRepo(t)
+	dir := g.WorkDir()
+	lines := func(vals ...string) string { return strings.Join(vals, "\n") + "\n" }
+	writeCommit(t, in, dir, "ctx.txt", lines("l1", "l2", "l3", "l4", "l5", "l6", "l7"), "ctx base")
+	writeCommit(t, in, dir, "old.txt", lines("a", "b", "c", "d"), "rename base")
+	in("push", "-q", "origin", "main")
+
+	t.Run("context drift: main edited nearby lines before a squash landing", func(t *testing.T) {
+		in("checkout", "-q", "-b", "polecat/ctx", "main")
+		head := writeCommit(t, in, dir, "ctx.txt", lines("l1", "l2", "l3", "l4", "L5", "l6", "l7"), "edit l5")
+		in("checkout", "-q", "main")
+		writeCommit(t, in, dir, "ctx.txt", lines("l1", "l2", "L3", "l4", "l5", "l6", "l7"), "edit l3 on main")
+		in("merge", "-q", "--squash", "polecat/ctx")
+		in("commit", "-q", "-m", "squash ctx")
+		in("push", "-q", "origin", "main")
+		if ok, err := g.SubmittedHeadOnTarget("origin", "main", head); err != nil || !ok {
+			t.Fatalf("ok=%v err=%v, want landed", ok, err)
+		}
+	})
+
+	t.Run("branch merged main in, then landed linearly", func(t *testing.T) {
+		in("checkout", "-q", "-b", "polecat/merge", "main~1")
+		m1 := writeCommit(t, in, dir, "m1.txt", "m1\n", "m1")
+		in("merge", "-q", "--no-edit", "--no-ff", "main")
+		head := writeCommit(t, in, dir, "m2.txt", "m2\n", "m2")
+		in("checkout", "-q", "main")
+		in("cherry-pick", m1)
+		in("cherry-pick", head)
+		in("push", "-q", "origin", "main")
+		if ok, err := g.SubmittedHeadOnTarget("origin", "main", head); err != nil || !ok {
+			t.Fatalf("ok=%v err=%v, want landed", ok, err)
+		}
+	})
+
+	t.Run("rename squash-landed, with renames and noprefix in user config", func(t *testing.T) {
+		in("config", "diff.renames", "true")
+		in("config", "diff.noprefix", "true")
+		defer in("config", "--unset", "diff.renames")
+		defer in("config", "--unset", "diff.noprefix")
+		in("checkout", "-q", "-b", "polecat/rename", "main")
+		in("mv", "old.txt", "new.txt")
+		in("commit", "-q", "-m", "rename")
+		head := writeCommit(t, in, dir, "new.txt", lines("a", "b", "C", "d"), "edit renamed")
+		in("checkout", "-q", "main")
+		writeCommit(t, in, dir, "unrelated.txt", "u\n", "unrelated")
+		in("merge", "-q", "--squash", "polecat/rename")
+		in("commit", "-q", "-m", "squash rename")
+		in("push", "-q", "origin", "main")
+		if ok, err := g.SubmittedHeadOnTarget("origin", "main", head); err != nil || !ok {
+			t.Fatalf("ok=%v err=%v, want landed", ok, err)
+		}
+	})
+
+	t.Run("partial squash is not landed", func(t *testing.T) {
+		in("checkout", "-q", "-b", "polecat/partial", "main")
+		writeCommit(t, in, dir, "p1.txt", "p1\n", "p1")
+		head := writeCommit(t, in, dir, "p2.txt", "p2\n", "p2")
+		in("checkout", "-q", "main")
+		in("checkout", "polecat/partial", "--", "p1.txt")
+		in("commit", "-q", "-m", "only p1")
+		in("push", "-q", "origin", "main")
+		if ok, err := g.SubmittedHeadOnTarget("origin", "main", head); err != nil || ok {
+			t.Fatalf("ok=%v err=%v, want not landed", ok, err)
+		}
+	})
+}

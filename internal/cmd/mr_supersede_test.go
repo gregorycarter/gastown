@@ -186,3 +186,68 @@ func TestDecideMRHold_PrefersTheMRJustCreated(t *testing.T) {
 		t.Fatalf("without a preference the newest open MR wins, got %+v", got)
 	}
 }
+
+// Holds carry from a same-branch predecessor even when it is kept (here its
+// head could not be checked), so the new MR is never less held.
+func TestSupersede_StagingHoldCarriedFromKeptPredecessor(t *testing.T) {
+	branch := "polecat/vault/kasb-x+abc"
+	bd := &fakeSupersedeBeads{pending: []*beads.Issue{
+		supersedeMR("kasb-wisp-old", "blocked", branch, shaOld, "staging-hold"),
+		supersedeMR("kasb-wisp-new", "open", branch, shaProduct),
+	}}
+	res := supersedeEarlierMRs(bd, func(string, string) (bool, error) { return false, errors.New("fetch failed") },
+		"kasb-x", "kasb-wisp-new", shaProduct, branch, io.Discard)
+	if len(bd.closed) != 0 {
+		t.Fatalf("closed %v", bd.closed)
+	}
+	up := bd.updates["kasb-wisp-new"]
+	if up.Status == nil || *up.Status != "blocked" || strings.Join(res.Carried, ",") != "staging-hold" {
+		t.Fatalf("update %+v carried %v, want blocked + staging-hold", up, res.Carried)
+	}
+}
+
+// A person-set hold keeps the predecessor as the record and moves onto the new MR.
+func TestSupersede_PersonHoldsKeptAndCarried(t *testing.T) {
+	branch := "polecat/vault/kasb-x+abc"
+	for _, hold := range mrPersonHoldLabels {
+		bd := &fakeSupersedeBeads{pending: []*beads.Issue{
+			supersedeMR("kasb-wisp-old", "blocked", branch, shaOld, hold),
+			supersedeMR("kasb-wisp-new", "open", branch, shaProduct),
+		}}
+		res := supersedeEarlierMRs(bd, func(string, string) (bool, error) { return false, nil },
+			"kasb-x", "kasb-wisp-new", shaProduct, branch, io.Discard)
+		if len(bd.closed) != 0 || res.Kept["kasb-wisp-old"] != "carries "+hold {
+			t.Fatalf("%s: closed %v kept %q", hold, bd.closed, res.Kept["kasb-wisp-old"])
+		}
+		up := bd.updates["kasb-wisp-new"]
+		if up.Status == nil || *up.Status != "blocked" || strings.Join(up.AddLabels, ",") != hold {
+			t.Fatalf("%s: new MR update %+v", hold, up)
+		}
+	}
+}
+
+// Holds on a DIFFERENT branch (the other half of a split bead) are not carried.
+func TestSupersede_OtherBranchHoldsAreNotCarried(t *testing.T) {
+	bd := &fakeSupersedeBeads{pending: []*beads.Issue{
+		supersedeMR("kasb-wisp-infra", "blocked", "polecat/vault/kasb-x+infra", shaInfra, "staging-hold"),
+		supersedeMR("kasb-wisp-new", "open", "polecat/vault/kasb-x+prod", shaProduct),
+	}}
+	supersedeEarlierMRs(bd, func(string, string) (bool, error) { return false, nil },
+		"kasb-x", "kasb-wisp-new", shaProduct, "polecat/vault/kasb-x+prod", io.Discard)
+	if len(bd.closed) != 0 || len(bd.updates) != 0 {
+		t.Fatalf("closed %v updates %v", bd.closed, bd.updates)
+	}
+}
+
+func TestDoneHoldMR_PrefersThisProcessMR(t *testing.T) {
+	old := doneSubmittedMRID
+	t.Cleanup(func() { doneSubmittedMRID = old })
+	doneSubmittedMRID = "kasb-wisp-new"
+	if got := doneHoldMR(nil, ""); got != "kasb-wisp-new" {
+		t.Fatalf("doneHoldMR = %q", got)
+	}
+	doneSubmittedMRID = ""
+	if got := doneHoldMR(nil, ""); got != "" {
+		t.Fatalf("doneHoldMR = %q, want empty", got)
+	}
+}

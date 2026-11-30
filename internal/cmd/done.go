@@ -2214,6 +2214,7 @@ notifyWitness:
 
 	// Update agent bead state (ZFC: self-report completion). If push/MR failed,
 	// keep the hook intact so Witness can recover the still-open work.
+	doneSubmittedMRID = mrID
 	if err := updateAgentStateAfterSubmission(cwd, townRoot, exitType, issueID, pushFailed, mrFailed); err != nil {
 		return err
 	}
@@ -2523,11 +2524,18 @@ func clearDoneCheckpoints(bd *beads.Beads, agentBeadID string) {
 	}
 }
 
-// doneActiveMR returns the MR this gt done recorded as the agent's active_mr
-// (set right after the MR was created or resumed), or "" when unknown. The
-// source's awaiting-merge hold prefers it over other pending MRs for the same
-// source (hq-ftw90s.5).
-func doneActiveMR(agentBd *beads.Beads, agentBeadID string) string {
+// doneSubmittedMRID is the MR this gt done process created or resumed. gt done
+// is a one-shot process; runDone sets it once the MR is known.
+var doneSubmittedMRID string
+
+// doneHoldMR returns the MR the source's awaiting-merge hold should name: the
+// one this gt done created or resumed, else the agent's recorded active_mr,
+// else "" (hq-ftw90s.5: it is preferred over other pending MRs for the source,
+// such as the other half of a split bead).
+func doneHoldMR(agentBd *beads.Beads, agentBeadID string) string {
+	if doneSubmittedMRID != "" {
+		return doneSubmittedMRID
+	}
 	if agentBd == nil || agentBeadID == "" {
 		return ""
 	}
@@ -2693,7 +2701,7 @@ func updateAgentStateOnDone(cwd, townRoot, exitType, issueID string) error {
 			if unchecked := beads.HasUncheckedCriteria(hookedBead); unchecked > 0 {
 				style.PrintWarning("hooked bead %s has %d unchecked acceptance criteria — skipping close", hookedBeadID, unchecked)
 				fmt.Fprintf(os.Stderr, "  The bead will remain open for witness/mayor review.\n")
-			} else if !applyMRHoldOrClose(hookBd, townRoot, exitType, hookedBeadID, hookedBead, doneActiveMR(agentBd, agentBeadID)) {
+			} else if !applyMRHoldOrClose(hookBd, townRoot, exitType, hookedBeadID, hookedBead, doneHoldMR(agentBd, agentBeadID)) {
 				// Submission is not completion (hq-19pxc): when an MR is in the
 				// queue applyMRHoldOrClose parks the bead instead and the
 				// Refinery's post-merge receipt is the single close point.

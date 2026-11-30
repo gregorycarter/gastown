@@ -28,15 +28,22 @@ type supersedeBeads interface {
 // An error means it could not be decided.
 type headOnTargetFunc func(target, head string) (bool, error)
 
-// mrLanderHoldLabels mark an MR the lander has acted on or a person must
-// decide; a resubmission never closes it.
-var mrLanderHoldLabels = []string{"landed-unproven", "landed-mechanically", "needs-operator", "needs-operator-rollout"}
+// mrLanderHoldLabels mark an MR the lander has acted on; a resubmission never
+// closes it.
+var mrLanderHoldLabels = []string{"landed-unproven", "landed-mechanically"}
 
-// mrCarryForwardLabels move from a superseded MR to its replacement. A staging
-// hold is head-bound (approval names a head), so it stays correct on the new
-// head; needs-repair, needs-rebase and landed-unproven describe the old head
-// and are never carried.
-var mrCarryForwardLabels = []string{"staging-hold"}
+// mrPersonHoldLabels are deliberate holds a person or role set (the lander's
+// repair sweep honours the same list, bt_land.sh). An MR carrying one is kept
+// as the record, and the hold is carried onto the new MR so a resubmission
+// cannot walk around it.
+var mrPersonHoldLabels = []string{"dispatch:hold", "needs-operator", "needs-operator-rollout",
+	"needs-review", "live-validation", "hold:main-gate", "stop-line"}
+
+// mrCarryForwardLabels move from every same-branch predecessor (closed or
+// kept) to its replacement. A staging hold is head-bound (approval names a
+// head), so it stays correct on the new head; needs-repair, needs-rebase and
+// landed-unproven describe the old head and are never carried.
+var mrCarryForwardLabels = append([]string{"staging-hold"}, mrPersonHoldLabels...)
 
 type supersedeResult struct {
 	Superseded []string
@@ -63,6 +70,15 @@ func supersedeEarlierMRs(bd supersedeBeads, onTarget headOnTargetFunc, issueID, 
 		if old == nil || old.ID == newMRID {
 			continue
 		}
+		if f := beads.ParseMRFields(old); f != nil && f.Branch == branch {
+			// Holds carry from every same-branch predecessor, superseded or
+			// kept, so the new MR is never less held than the one it follows.
+			for _, l := range mrCarryForwardLabels {
+				if beads.HasLabel(old, l) {
+					carry[l] = true
+				}
+			}
+		}
 		reason := supersedeKeepReason(old, onTarget, branch)
 		if reason != "" {
 			res.Kept[old.ID] = reason
@@ -79,11 +95,6 @@ func supersedeEarlierMRs(bd supersedeBeads, onTarget headOnTargetFunc, issueID, 
 		}
 		res.Superseded = append(res.Superseded, old.ID)
 		fmt.Fprintf(out, "  ○ SUPERSEDED earlier MR %s (same branch, %s)\n", old.ID, closeReason)
-		for _, l := range mrCarryForwardLabels {
-			if beads.HasLabel(old, l) {
-				carry[l] = true
-			}
-		}
 	}
 	for _, l := range mrCarryForwardLabels {
 		if carry[l] {
@@ -91,7 +102,7 @@ func supersedeEarlierMRs(bd supersedeBeads, onTarget headOnTargetFunc, issueID, 
 		}
 	}
 	if len(res.Carried) > 0 {
-		// The lander's convention for a held MR is blocked + staging-hold.
+		// The lander's convention for a held MR is blocked + the hold label.
 		blocked := "blocked"
 		if err := bd.Update(newMRID, beads.UpdateOptions{Status: &blocked, AddLabels: res.Carried}); err != nil {
 			fmt.Fprintf(out, "  Warning: could not carry %v onto %s: %v\n", res.Carried, newMRID, err)
@@ -116,7 +127,7 @@ func supersedeKeepReason(old *beads.Issue, onTarget headOnTargetFunc, branch str
 	default:
 		return "status " + old.Status
 	}
-	for _, l := range mrLanderHoldLabels {
+	for _, l := range append(append([]string{}, mrLanderHoldLabels...), mrPersonHoldLabels...) {
 		if beads.HasLabel(old, l) {
 			return "carries " + l
 		}

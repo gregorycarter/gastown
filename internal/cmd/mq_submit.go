@@ -278,9 +278,6 @@ func runMqSubmit(cmd *cobra.Command, args []string) error {
 			style.PrintWarning("MR bead prefix mismatch: %v\nThe refinery may not find this MR — check 'gt mq list %s'", prefixErr, rigName)
 		}
 
-		// Nudge refinery to pick up the new MR
-		nudgeRefinery(rigName, "MERGE_READY received - check inbox for pending work")
-
 		// GH#2599: Back-link source issue to MR bead for discoverability.
 		if issueID != "" {
 			comment := fmt.Sprintf("MR created: %s", mrIssue.ID)
@@ -296,6 +293,10 @@ func runMqSubmit(cmd *cobra.Command, args []string) error {
 		supersedeEarlierMRs(bd, func(target, head string) (bool, error) {
 			return g.SubmittedHeadOnTarget("origin", target, head)
 		}, issueID, mrIssue.ID, commitSHA, branch, os.Stdout)
+
+		// Nudge the refinery only after the supersede pass, which may have
+		// blocked the new MR with a carried hold (hq-ftw90s.5 review).
+		nudgeRefinery(rigName, "MERGE_READY received - check inbox for pending work")
 	}
 
 	// Success output
