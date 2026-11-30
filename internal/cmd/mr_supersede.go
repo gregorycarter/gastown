@@ -3,6 +3,7 @@ package cmd
 import (
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 
 	"github.com/steveyegge/gastown/internal/beads"
@@ -22,6 +23,7 @@ type supersedeBeads interface {
 	FindPendingMRsForIssue(issueID string) ([]*beads.Issue, error)
 	CloseWithReason(reason string, ids ...string) error
 	Update(id string, opts beads.UpdateOptions) error
+	AddComment(id, comment string) error
 }
 
 // headOnTargetFunc reports whether head is already on target (fresh fetch).
@@ -108,6 +110,18 @@ func supersedeEarlierMRs(bd supersedeBeads, onTarget headOnTargetFunc, issueID, 
 			fmt.Fprintf(out, "  Warning: could not carry %v onto %s: %v\n", res.Carried, newMRID, err)
 		} else {
 			fmt.Fprintf(out, "  ○ Carried %s onto %s (blocked)\n", strings.Join(res.Carried, ", "), newMRID)
+			note := fmt.Sprintf("gt: carried %s from this source's earlier MR(s) on the same branch, so this MR is held too.", strings.Join(res.Carried, ", "))
+			if len(res.Kept) > 0 {
+				var kept []string
+				for id, why := range res.Kept {
+					kept = append(kept, id+" ("+why+")")
+				}
+				sort.Strings(kept)
+				note += " Kept, not superseded: " + strings.Join(kept, "; ") + ". Release THIS MR (the newest head), not the kept one."
+			}
+			if err := bd.AddComment(newMRID, note); err != nil {
+				fmt.Fprintf(out, "  Warning: could not comment on %s: %v\n", newMRID, err)
+			}
 		}
 	}
 	return res

@@ -74,9 +74,11 @@ func (g *Git) SubmittedHeadOnTarget(remote, branch, commit string) (bool, error)
 	if delta != "" && have[delta] {
 		return true, nil
 	}
-	// Rebased series: every submitted non-merge change is on the target.
+	// Rebased series: every submitted non-merge change is on the target. A
+	// branch whose only content is a merge commit's own edits cannot be
+	// judged per commit: undecidable, so callers keep the MR.
 	if len(submitted) == 0 {
-		return false, nil
+		return false, fmt.Errorf("submitted change of %s is only in merge commits; cannot prove it is not on %s/%s", shortSHA(commit), remote, branch)
 	}
 	for _, id := range submitted {
 		if !have[id] {

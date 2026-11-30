@@ -10,10 +10,11 @@ import (
 )
 
 type fakeSupersedeBeads struct {
-	pending []*beads.Issue
-	findErr error
-	closed  map[string]string
-	updates map[string]beads.UpdateOptions
+	pending  []*beads.Issue
+	findErr  error
+	closed   map[string]string
+	updates  map[string]beads.UpdateOptions
+	comments map[string]string
 }
 
 func (f *fakeSupersedeBeads) FindPendingMRsForIssue(string) ([]*beads.Issue, error) {
@@ -27,6 +28,14 @@ func (f *fakeSupersedeBeads) CloseWithReason(reason string, ids ...string) error
 	for _, id := range ids {
 		f.closed[id] = reason
 	}
+	return nil
+}
+
+func (f *fakeSupersedeBeads) AddComment(id, comment string) error {
+	if f.comments == nil {
+		f.comments = map[string]string{}
+	}
+	f.comments[id] = comment
 	return nil
 }
 
@@ -222,6 +231,9 @@ func TestSupersede_PersonHoldsKeptAndCarried(t *testing.T) {
 		up := bd.updates["kasb-wisp-new"]
 		if up.Status == nil || *up.Status != "blocked" || strings.Join(up.AddLabels, ",") != hold {
 			t.Fatalf("%s: new MR update %+v", hold, up)
+		}
+		if c := bd.comments["kasb-wisp-new"]; !strings.Contains(c, "kasb-wisp-old") || !strings.Contains(c, "Release THIS MR") {
+			t.Fatalf("%s: comment %q should name the kept predecessor", hold, c)
 		}
 	}
 }
