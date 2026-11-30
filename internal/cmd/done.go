@@ -2083,25 +2083,12 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 				style.PrintWarning("MR bead prefix mismatch: %v\nThe refinery may not find this MR — check 'gt mq list %s'", prefixErr, rigName)
 			}
 
-			// GH#3032: Supersede older open MRs for the same source issue.
-			// When a polecat re-submits after fixing a gate failure, the old MR
-			// (same branch, different SHA) is stale. Close it so the refinery
-			// doesn't process the old submission.
-			if issueID != "" {
-				if oldMRs, findErr := bd.FindOpenMRsForIssue(issueID); findErr == nil {
-					for _, old := range oldMRs {
-						if old.ID == mrID {
-							continue // skip the one we just created
-						}
-						reason := fmt.Sprintf("superseded by %s", mrID)
-						if closeErr := bd.CloseWithReason(reason, old.ID); closeErr != nil {
-							style.PrintWarning("could not supersede old MR %s: %v", old.ID, closeErr)
-							continue
-						}
-						fmt.Printf("  %s Superseded old MR: %s\n", style.Dim.Render("○"), old.ID)
-					}
-				}
-			}
+			// GH#3032 / hq-ftw90s.5: a re-submission supersedes the source's
+			// earlier MRs on the SAME branch (open or blocked), never another
+			// branch of a split bead and never a head already on the target.
+			supersedeEarlierMRs(bd, func(target, head string) (bool, error) {
+				return g.SubmittedHeadOnTarget("origin", target, head)
+			}, issueID, mrID, commitSHA, branch, os.Stdout)
 
 			// Update agent bead with active_mr reference (for traceability).
 			// Agent beads live in HQ regardless of rig prefix — bypass routing
@@ -2536,6 +2523,21 @@ func clearDoneCheckpoints(bd *beads.Beads, agentBeadID string) {
 	}
 }
 
+// doneActiveMR returns the MR this gt done recorded as the agent's active_mr
+// (set right after the MR was created or resumed), or "" when unknown. The
+// source's awaiting-merge hold prefers it over other pending MRs for the same
+// source (hq-ftw90s.5).
+func doneActiveMR(agentBd *beads.Beads, agentBeadID string) string {
+	if agentBd == nil || agentBeadID == "" {
+		return ""
+	}
+	_, fields, err := agentBd.GetAgentBead(agentBeadID)
+	if err != nil || fields == nil {
+		return ""
+	}
+	return strings.TrimSpace(fields.ActiveMR)
+}
+
 // updateAgentStateOnDone closes the hooked work bead and reports cleanup status.
 // Uses issueID directly to find the hooked bead instead of reading the agent bead's
 // hook_bead slot (hq-l6mm5: direct bead tracking).
@@ -2691,7 +2693,7 @@ func updateAgentStateOnDone(cwd, townRoot, exitType, issueID string) error {
 			if unchecked := beads.HasUncheckedCriteria(hookedBead); unchecked > 0 {
 				style.PrintWarning("hooked bead %s has %d unchecked acceptance criteria — skipping close", hookedBeadID, unchecked)
 				fmt.Fprintf(os.Stderr, "  The bead will remain open for witness/mayor review.\n")
-			} else if !applyMRHoldOrClose(hookBd, townRoot, exitType, hookedBeadID, hookedBead) {
+			} else if !applyMRHoldOrClose(hookBd, townRoot, exitType, hookedBeadID, hookedBead, doneActiveMR(agentBd, agentBeadID)) {
 				// Submission is not completion (hq-19pxc): when an MR is in the
 				// queue applyMRHoldOrClose parks the bead instead and the
 				// Refinery's post-merge receipt is the single close point.

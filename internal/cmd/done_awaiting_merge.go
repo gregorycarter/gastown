@@ -33,7 +33,7 @@ type mrHoldDecision struct {
 // the same evidence is what the Refinery and the convoy feeder read. That keeps
 // no-merge, review-only, DEFERRED and MR-creation-failed exits on the existing
 // close path with no extra bookkeeping.
-func decideMRHold(bd awaitingMergeBeads, closeOnMerge bool, exitType, hookedBeadID string, hookedBead *beads.Issue) mrHoldDecision {
+func decideMRHold(bd awaitingMergeBeads, closeOnMerge bool, exitType, hookedBeadID string, hookedBead *beads.Issue, preferMRID string) mrHoldDecision {
 	if !closeOnMerge {
 		return mrHoldDecision{Reason: "workflow.close_on_merge=false"}
 	}
@@ -72,9 +72,17 @@ func decideMRHold(bd awaitingMergeBeads, closeOnMerge bool, exitType, hookedBead
 		return mrHoldDecision{Reason: "no pending MR for source"}
 	}
 
-	// Newest open MR wins when a supersede pass has not run yet; otherwise
-	// the newest held MR (FindPendingMRsForIssue lists open MRs last).
+	// The MR this gt done just created or resumed wins (hq-ftw90s.5: it may
+	// be blocked after a carried staging-hold, or share the source with a
+	// split bead's other half). Otherwise the newest open MR, else the newest
+	// held one (FindPendingMRsForIssue lists open MRs last).
 	mr := pendingMRs[len(pendingMRs)-1]
+	for _, p := range pendingMRs {
+		if preferMRID != "" && p != nil && p.ID == preferMRID {
+			mr = p
+			break
+		}
+	}
 	return mrHoldDecision{Hold: true, MRID: mr.ID, Reason: mr.Status + " MR " + mr.ID}
 }
 
@@ -102,8 +110,8 @@ func holdSourceForMerge(bd awaitingMergeBeads, hookedBeadID string, hookedBead *
 // applyMRHoldOrClose is the single decision point gt done uses in place of an
 // unconditional Close. It returns true when the bead was held (caller must not
 // close it).
-func applyMRHoldOrClose(bd awaitingMergeBeads, townRoot, exitType, hookedBeadID string, hookedBead *beads.Issue) bool {
-	decision := decideMRHold(bd, config.CloseOnMergeEnabledForTown(townRoot), exitType, hookedBeadID, hookedBead)
+func applyMRHoldOrClose(bd awaitingMergeBeads, townRoot, exitType, hookedBeadID string, hookedBead *beads.Issue, preferMRID string) bool {
+	decision := decideMRHold(bd, config.CloseOnMergeEnabledForTown(townRoot), exitType, hookedBeadID, hookedBead, preferMRID)
 	if !decision.Hold {
 		fmt.Fprintf(os.Stderr, "Closing source bead %s on done (%s)\n", hookedBeadID, decision.Reason)
 		return false

@@ -141,7 +141,7 @@ func TestDecideMRHold(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := decideMRHold(tt.bd, tt.closeOnMerge, tt.exitType, tt.beadID, tt.issue)
+			got := decideMRHold(tt.bd, tt.closeOnMerge, tt.exitType, tt.beadID, tt.issue, "")
 			if got.Hold != tt.wantHold {
 				t.Fatalf("Hold = %v (%s), want %v", got.Hold, got.Reason, tt.wantHold)
 			}
@@ -154,7 +154,7 @@ func TestDecideMRHold(t *testing.T) {
 
 func TestDecideMRHoldPicksNewestOpenMR(t *testing.T) {
 	bd := &fakeAwaitingMergeBeads{openMRs: []*beads.Issue{openMR("bt-wisp-tgbaa"), openMR("bt-wisp-xq1yy")}}
-	got := decideMRHold(bd, true, ExitCompleted, "bt-j6uu.12", hq19pxcSource())
+	got := decideMRHold(bd, true, ExitCompleted, "bt-j6uu.12", hq19pxcSource(), "")
 	if !got.Hold || got.MRID != "bt-wisp-xq1yy" {
 		t.Fatalf("got %+v, want hold on the newest MR bt-wisp-xq1yy", got)
 	}
@@ -165,7 +165,7 @@ func TestDecideMRHoldPicksNewestOpenMR(t *testing.T) {
 func TestDecideMRHoldKeepsSourceWhileMRBlocked(t *testing.T) {
 	blocked := &beads.Issue{ID: "kasb-wisp-zuwqr", Labels: []string{"gt:merge-request", "needs-repair"}, Status: "blocked"}
 	bd := &fakeAwaitingMergeBeads{openMRs: []*beads.Issue{blocked}}
-	got := decideMRHold(bd, true, ExitCompleted, "kasb-w7f69", &beads.Issue{ID: "kasb-w7f69"})
+	got := decideMRHold(bd, true, ExitCompleted, "kasb-w7f69", &beads.Issue{ID: "kasb-w7f69"}, "")
 	if !got.Hold || got.MRID != "kasb-wisp-zuwqr" {
 		t.Fatalf("got %+v, want hold on blocked MR kasb-wisp-zuwqr", got)
 	}
@@ -216,14 +216,14 @@ func TestApplyMRHoldOrCloseReturnsFalseWhenHoldFails(t *testing.T) {
 		openMRs:   []*beads.Issue{openMR("bt-wisp-tgbaa")},
 		updateErr: errors.New("dolt write failed"),
 	}
-	if held := applyMRHoldOrClose(bd, t.TempDir(), ExitCompleted, "bt-j6uu.12", hq19pxcSource()); !held {
+	if held := applyMRHoldOrClose(bd, t.TempDir(), ExitCompleted, "bt-j6uu.12", hq19pxcSource(), ""); !held {
 		t.Fatal("a failed hold must still suppress the close")
 	}
 }
 
 func TestApplyMRHoldOrCloseClosesWithoutMR(t *testing.T) {
 	bd := &fakeAwaitingMergeBeads{}
-	if held := applyMRHoldOrClose(bd, t.TempDir(), ExitCompleted, "bt-j6uu.12", hq19pxcSource()); held {
+	if held := applyMRHoldOrClose(bd, t.TempDir(), ExitCompleted, "bt-j6uu.12", hq19pxcSource(), ""); held {
 		t.Fatal("without an open MR gt done must still close the source bead")
 	}
 	if bd.updateCalls != 0 {

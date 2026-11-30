@@ -289,27 +289,13 @@ func runMqSubmit(cmd *cobra.Command, args []string) error {
 			}
 		}
 
-		// Supersede older open MRs for the same source issue.
-		// When a new polecat reattempts an issue, the old MR (different branch)
-		// is orphaned. Close it so the queue and GitHub PRs stay clean.
-		if issueID != "" {
-			if oldMRs, err := bd.FindOpenMRsForIssue(issueID); err == nil {
-				for _, old := range oldMRs {
-					if old.ID == mrIssue.ID {
-						continue // skip the one we just created
-					}
-					reason := fmt.Sprintf("superseded by %s", mrIssue.ID)
-					if err := bd.CloseWithReason(reason, old.ID); err != nil {
-						style.PrintWarning("could not supersede old MR %s: %v", old.ID, err)
-						continue
-					}
-					fmt.Printf("  %s Superseded old MR: %s\n", style.Dim.Render("○"), old.ID)
-
-					// Leave superseded remote branches intact. Branch deletion belongs to
-					// verified post-merge cleanup, not submit-time queue maintenance.
-				}
-			}
-		}
+		// hq-ftw90s.5: supersede only the source's earlier MRs on the SAME
+		// branch, never a split bead's other half or a head already on the
+		// target. Superseded remote branches are left intact; branch deletion
+		// belongs to verified post-merge cleanup.
+		supersedeEarlierMRs(bd, func(target, head string) (bool, error) {
+			return g.SubmittedHeadOnTarget("origin", target, head)
+		}, issueID, mrIssue.ID, commitSHA, branch, os.Stdout)
 	}
 
 	// Success output
