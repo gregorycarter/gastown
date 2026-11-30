@@ -291,10 +291,16 @@ func TestHasUnresolvedBlockersFallsBackToListFields(t *testing.T) {
 }
 
 func TestListMergeRequestsHydratesWispMRBlockers(t *testing.T) {
+	for _, mode := range []string{"rows", "fail"} {
+		t.Run("detail-sql-"+mode, func(t *testing.T) { testListMergeRequestsHydratesWispMRBlockers(t, mode) })
+	}
+}
+
+func testListMergeRequestsHydratesWispMRBlockers(t *testing.T, mode string) {
 	if runtime.GOOS == "windows" {
 		t.Skip("test uses Unix shell script mock for bd")
 	}
-	installListMergeRequestsBDStub(t, false)
+	installListMergeRequestsBDStub(t, mode == "rows", mode)
 
 	b := New(t.TempDir())
 	issues, err := b.ListMergeRequests(ListOptions{Label: "gt:merge-request", Status: "open", Priority: -1})
@@ -321,13 +327,23 @@ func TestListMergeRequestsHydratesWispMRBlockers(t *testing.T) {
 	if len(issue.Dependencies) != 1 {
 		t.Fatalf("Dependencies len = %d, want 1", len(issue.Dependencies))
 	}
+	if mode == "rows" {
+		// SQL path: bd show is never called (the stub fails it), and the
+		// detail fields callers read come from the one query.
+		if issue.Type != "task" || string(issue.Metadata) != `{"delivery_recovery":"x"}` {
+			t.Fatalf("type %q metadata %s, want task and the decoded metadata object", issue.Type, issue.Metadata)
+		}
+		if issue.Dependencies[0].DependencyType != "blocks" || issue.Dependencies[0].Status != "open" {
+			t.Fatalf("dependency = %#v", issue.Dependencies[0])
+		}
+	}
 }
 
 func TestListMergeRequestsReturnsHydrationError(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("test uses Unix shell script mock for bd")
 	}
-	installListMergeRequestsBDStub(t, true)
+	installListMergeRequestsBDStub(t, true, "fail")
 
 	b := New(t.TempDir())
 	_, err := b.ListMergeRequests(ListOptions{Label: "gt:merge-request", Status: "open", Priority: -1})
@@ -355,8 +371,20 @@ func TestListMergeRequestsFiltersRigBeforeHydration(t *testing.T) {
 	}
 }
 
-func installListMergeRequestsBDStub(t *testing.T, failShow bool) {
+// detailMode controls the hq-5wuvlg detail SQL (the query naming
+// wisp_dependencies): "rows" answers with the MR's detail and a blocking
+// dependency; "fail" exits non-zero so the bd show fallback runs.
+func installListMergeRequestsBDStub(t *testing.T, failShow bool, detailMode ...string) {
 	t.Helper()
+	detailCase := `
+    case "$*" in *wisp_dependencies*)
+      printf '%s\n' '[{"id":"gt-wisp-mr","issue_type":"task","metadata":"{\"delivery_recovery\":\"x\"}","close_reason":"","closed_at":null,"dep_type":"blocks","dep_issue":"gt-blocker","dep_wisp":null,"dep_external":null,"dep_title":"Blocker","dep_status":"open","dep_priority":1,"dep_issue_type":"task","dep_close_reason":""}]'
+      exit 0 ;;
+    esac`
+	if len(detailMode) > 0 && detailMode[0] == "fail" {
+		detailCase = `
+    case "$*" in *wisp_dependencies*) echo 'detail sql failed' >&2; exit 2 ;; esac`
+	}
 	ResetBdAllowStaleCacheForTest()
 	t.Cleanup(ResetBdAllowStaleCacheForTest)
 
@@ -385,7 +413,7 @@ case "${1:-}" in
     printf '%s\n' '[]'
     exit 0
     ;;
-  sql)
+  sql)` + detailCase + `
     printf '%s\n' '[{"id":"gt-wisp-mr","title":"Merge: gt-source","description":"branch: polecat/test/gt-source@abc\ntarget: main\nsource_issue: gt-source\nrig: gastown\n","status":"open","priority":1,"assignee":"","created_at":"2026-06-29T00:00:00Z","updated_at":"2026-06-29T00:00:00Z","created_by":"tester","labels_csv":"gt:merge-request"}]'
     exit 0
     ;;
@@ -490,3 +518,41 @@ esac
 		t.Fatalf("prefix id matched %+v", other)
 	}
 }
+
+func TestNormalizeSQLMetadata(t *testing.T) {
+	cases := map[string]string{
+		`null`:                     "",
+		`""`:                       "",
+		`"{}"`:                     "",
+		`{}`:                       "",
+		`"{\"a\":1}"`:            `{"a":1}`,
+		`{"a":1}`:                  `{"a":1}`,
+		`"{\"k\":\"v \\\"q\\\"\"}"`: `{"k":"v \"q\""}`,
+	}
+	for in, want := range cases {
+		got, err := normalizeSQLMetadata(json.RawMessage(in))
+		if err != nil {
+			t.Fatalf("%s: %v", in, err)
+		}
+		if string(got) != want {
+			t.Fatalf("normalizeSQLMetadata(%s) = %s, want %s", in, got, want)
+		}
+	}
+	if _, err := normalizeSQLMetadata(json.RawMessage(`"{not json"`)); err == nil {
+		t.Fatal("invalid metadata must error so the caller falls back to bd show")
+	}
+}
+
+// A merge-blocks dependency resolves only on a "Merged in" close reason; the
+// SQL path must carry the target's close_reason for that.
+func TestWispMRDetailMergeBlocksUsesTargetCloseReason(t *testing.T) {
+	issue := &Issue{ID: "gt-wisp-mr", Dependencies: []IssueDep{
+		{ID: "gt-a", Status: "closed", DependencyType: "merge-blocks", CloseReason: "Merged in gt-wisp-x"},
+		{ID: "gt-b", Status: "closed", DependencyType: "merge-blocks", CloseReason: "superseded"},
+	}}
+	normalizeUnresolvedBlockers(issue)
+	if strings.Join(issue.BlockedBy, ",") != "gt-b" {
+		t.Fatalf("BlockedBy = %v, want only gt-b", issue.BlockedBy)
+	}
+}
+

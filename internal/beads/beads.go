@@ -1364,7 +1364,201 @@ func (b *Beads) ListMergeRequests(opts ListOptions) ([]*Issue, error) {
 	}
 
 	issueResults = filterMergeRequestsByRig(issueResults, opts.Rig)
-	return b.hydrateMergeRequestDetails(issueResults)
+	return b.hydrateListedMergeRequests(issueResults, labelFilter, statusFilter)
+}
+
+// hydrateListedMergeRequests fills in what callers read from bd show detail
+// (issue_type, metadata, close fields, blocking dependencies) for listed MRs.
+//
+// hq-5wuvlg: the bd show path (ShowMultiple over every listed id) cost ~5 s
+// for 16 MRs, past 30-90 s under Dolt contention, and ran in every lander
+// pass (7 gt mq list calls) and every dispatch; with Status "all" it showed
+// every closed MR too. Wisp MRs are now hydrated by ONE SQL over the same
+// label/status selection as the listing. Issues-table MRs, wisps the detail
+// query did not return (created between the two queries), and any SQL failure
+// fall back to the bd show path, so the result is never less complete.
+func (b *Beads) hydrateListedMergeRequests(issues []*Issue, labelFilter, statusFilter string) ([]*Issue, error) {
+	var wispIDs []string
+	for _, issue := range issues {
+		if issue != nil && issue.Ephemeral && issue.ID != "" {
+			wispIDs = append(wispIDs, issue.ID)
+		}
+	}
+	if len(wispIDs) == 0 {
+		return b.hydrateMergeRequestDetails(issues)
+	}
+	details, err := b.wispMergeRequestDetailsSQL(labelFilter, statusFilter)
+	if err != nil {
+		return b.hydrateMergeRequestDetails(issues)
+	}
+	var rest []*Issue
+	for _, issue := range issues {
+		if issue == nil || issue.ID == "" {
+			continue
+		}
+		if _, ok := details[issue.ID]; !issue.Ephemeral || !ok {
+			rest = append(rest, issue)
+		}
+	}
+	shown := map[string]*Issue{}
+	if len(rest) > 0 {
+		hydratedRest, err := b.hydrateMergeRequestDetails(rest)
+		if err != nil {
+			return nil, err
+		}
+		for _, h := range hydratedRest {
+			if h != nil {
+				shown[h.ID] = h
+			}
+		}
+	}
+	out := make([]*Issue, 0, len(issues))
+	for _, issue := range issues {
+		if issue == nil || issue.ID == "" {
+			out = append(out, issue)
+			continue
+		}
+		if h, ok := shown[issue.ID]; ok {
+			out = append(out, h)
+			continue
+		}
+		d := details[issue.ID]
+		h := *issue
+		h.Type = d.issueType
+		h.Metadata = d.metadata
+		h.CloseReason = d.closeReason
+		h.ClosedAt = d.closedAt
+		h.Dependencies = d.deps
+		h.DependencyCount = len(d.deps)
+		normalizeUnresolvedBlockers(&h)
+		out = append(out, &h)
+	}
+	return out, nil
+}
+
+type wispMRDetail struct {
+	issueType   string
+	metadata    json.RawMessage
+	closeReason string
+	closedAt    string
+	deps        []IssueDep
+}
+
+// wispMergeRequestDetailsSQL returns, per selected MR wisp, the detail fields
+// and outgoing dependencies with each target's status and close reason (what
+// isResolvedDependency needs: merge-blocks resolve only on "Merged in").
+func (b *Beads) wispMergeRequestDetailsSQL(labelFilter, statusFilter string) (map[string]*wispMRDetail, error) {
+	query := fmt.Sprintf(
+		"SELECT w.id, w.issue_type, w.metadata, w.close_reason, w.closed_at, "+
+			"d.type AS dep_type, d.depends_on_issue_id AS dep_issue, d.depends_on_wisp_id AS dep_wisp, "+
+			"d.depends_on_external AS dep_external, "+
+			"COALESCE(i.title, tw.title) AS dep_title, COALESCE(i.status, tw.status) AS dep_status, "+
+			"COALESCE(i.priority, tw.priority) AS dep_priority, COALESCE(i.issue_type, tw.issue_type) AS dep_issue_type, "+
+			"COALESCE(i.close_reason, tw.close_reason) AS dep_close_reason "+
+			"FROM wisps w "+
+			"JOIN wisp_labels l ON w.id = l.issue_id "+
+			"LEFT JOIN wisp_dependencies d ON d.issue_id = w.id "+
+			"LEFT JOIN issues i ON i.id = d.depends_on_issue_id "+
+			"LEFT JOIN wisps tw ON tw.id = d.depends_on_wisp_id "+
+			"WHERE %s AND %s",
+		labelFilter, statusFilter)
+	out, err := b.run("sql", "--json", query)
+	if err != nil {
+		return nil, err
+	}
+	if len(out) == 0 || !isJSONBytes(out) {
+		return nil, fmt.Errorf("merge-request detail query: non-JSON output")
+	}
+	var rows []struct {
+		ID             string          `json:"id"`
+		IssueType      *string         `json:"issue_type"`
+		Metadata       json.RawMessage `json:"metadata"`
+		CloseReason    *string         `json:"close_reason"`
+		ClosedAt       *string         `json:"closed_at"`
+		DepType        *string         `json:"dep_type"`
+		DepIssue       *string         `json:"dep_issue"`
+		DepWisp        *string         `json:"dep_wisp"`
+		DepExternal    *string         `json:"dep_external"`
+		DepTitle       *string         `json:"dep_title"`
+		DepStatus      *string         `json:"dep_status"`
+		DepPriority    *int            `json:"dep_priority"`
+		DepIssueType   *string         `json:"dep_issue_type"`
+		DepCloseReason *string         `json:"dep_close_reason"`
+	}
+	if err := json.Unmarshal(out, &rows); err != nil {
+		return nil, fmt.Errorf("merge-request detail query: %w", err)
+	}
+	str := func(p *string) string {
+		if p == nil {
+			return ""
+		}
+		return *p
+	}
+	details := make(map[string]*wispMRDetail, len(rows))
+	for _, row := range rows {
+		if row.ID == "" {
+			return nil, fmt.Errorf("merge-request detail query: row without id")
+		}
+		d := details[row.ID]
+		if d == nil {
+			meta, err := normalizeSQLMetadata(row.Metadata)
+			if err != nil {
+				return nil, fmt.Errorf("merge-request detail query: %s metadata: %w", row.ID, err)
+			}
+			d = &wispMRDetail{issueType: str(row.IssueType), metadata: meta,
+				closeReason: str(row.CloseReason), closedAt: str(row.ClosedAt)}
+			details[row.ID] = d
+		}
+		target := str(row.DepIssue)
+		if target == "" {
+			target = str(row.DepWisp)
+		}
+		if target == "" {
+			target = str(row.DepExternal)
+		}
+		if target == "" && str(row.DepType) == "" {
+			continue // the LEFT JOIN row of an MR with no dependencies
+		}
+		dep := IssueDep{ID: target, Title: str(row.DepTitle), Status: str(row.DepStatus),
+			Type: str(row.DepIssueType), CloseReason: str(row.DepCloseReason),
+			DependencyType: knownDependencyRelation(str(row.DepType))}
+		if dep.DependencyType == "" {
+			dep.DependencyType = strings.ToLower(strings.TrimSpace(str(row.DepType)))
+		}
+		if row.DepPriority != nil {
+			dep.Priority = *row.DepPriority
+		}
+		d.deps = append(d.deps, dep)
+	}
+	return details, nil
+}
+
+// normalizeSQLMetadata turns a JSON column as bd sql --json renders it (a JSON
+// string holding the object, the object itself, or null) into the raw object
+// bd show emits, and nil for an empty one (bd show omits it).
+func normalizeSQLMetadata(raw json.RawMessage) (json.RawMessage, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil, nil
+	}
+	if strings.HasPrefix(trimmed, "\"") {
+		var inner string
+		if err := json.Unmarshal(raw, &inner); err != nil {
+			return nil, err
+		}
+		trimmed = strings.TrimSpace(inner)
+		if trimmed == "" || trimmed == "null" {
+			return nil, nil
+		}
+	}
+	if !json.Valid([]byte(trimmed)) {
+		return nil, fmt.Errorf("invalid JSON")
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &obj); err == nil && len(obj) == 0 {
+		return nil, nil
+	}
+	return json.RawMessage(trimmed), nil
 }
 
 func filterMergeRequestsByRig(issues []*Issue, rigName string) []*Issue {
