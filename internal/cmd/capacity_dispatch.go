@@ -1716,11 +1716,42 @@ func foundWorkBeadIDs(ids []string, info map[string]beadStatusInfo) []string {
 	return found
 }
 
-func runBlockedWorkQuery(beadsDir string, _ []string) ([]byte, error) {
+func runBlockedWorkQuery(beadsDir string, ids []string) ([]byte, error) {
 	// Use Beads wrapper to get proper BEADS_DIR resolution, --allow-stale,
 	// and BEADS_DOLT_PORT translation.
 	b := beads.NewWithBeadsDir(filepath.Dir(beadsDir), beadsDir)
+	if args, ok := scopedBlockedArgs(ids); ok {
+		out, err := b.Run(args...)
+		if !isUnknownBlockedIDFlag(err) {
+			return out, err
+		}
+		// A bd without --id (older binary, or after a rollback): the full scan below.
+	}
 	return b.Run("blocked", "--json")
+}
+
+// scopedBlockedArgs scopes `bd blocked` to the queued work-bead IDs (kasb-uf8jk). The
+// whole-database scan took 19-31 s and 17.7 MB on the live kasb town (30 Nov 2026), which
+// made scheduler dispatch fail with "all bd blocked queries failed". For those IDs the
+// scoped result equals the full one filtered, and nothing but preservedPrerequisiteCounts
+// reads entries beyond them. That ranking only counts Hisn sources and walks only hisn-
+// blockers, so a database queried for any hisn- ID keeps the full scan.
+func scopedBlockedArgs(ids []string) ([]string, bool) {
+	if len(ids) == 0 {
+		return nil, false
+	}
+	for _, id := range ids {
+		if strings.HasPrefix(id, "hisn-") {
+			return nil, false
+		}
+	}
+	return []string{"blocked", "--json", "--id", strings.Join(ids, ",")}, true
+}
+
+// isUnknownBlockedIDFlag recognises a bd that predates `bd blocked --id`. ZFC exception:
+// a capability fallback only, never a routing or readiness decision.
+func isUnknownBlockedIDFlag(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "unknown flag: --id")
 }
 
 func listBlockedWorkBeadIDStates(townRoot string, workBeadIDs []string) (map[string]bool, map[string]bool, error) {
