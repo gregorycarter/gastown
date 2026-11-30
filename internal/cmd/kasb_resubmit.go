@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -108,15 +109,7 @@ func init() {
 			return fmt.Errorf("push the verified branch before resubmission")
 		}
 		run := func(args ...string) (string, error) {
-			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-			defer cancel()
-			c := exec.CommandContext(ctx, "python3", args...)
-			c.Dir = root
-			out, err := c.CombinedOutput()
-			if err != nil {
-				return "", fmt.Errorf("receipt check: %s: %w", out, err)
-			}
-			return strings.TrimSpace(string(out)), nil
+			return runKasbReceiptCheck(root, resubmitReceiptTimeout(), args...)
 		}
 		scope, err := run("scripts/delivery/work_scope.py", "classify", "--base", "origin/main", "--scope-only")
 		if err != nil {
@@ -180,4 +173,52 @@ func init() {
 		fmt.Fprintf(cmd.OutOrStdout(), "Reopened original MR %s at %s; run gt done to finish the existing source.\n", r.MR, head)
 		return nil
 	}})
+}
+
+// hq-bkgtkk: each receipt check ran under a fixed 60 s; preflight.py
+// verify-receipt takes ~77 s on a large receipt, so resubmit-recovery was
+// killed every time ("receipt check: : signal: killed"). The default is now
+// 180 s, overridable with GT_RESUBMIT_RECEIPT_TIMEOUT (a Go duration such as
+// "5m", or whole seconds).
+const defaultResubmitReceiptTimeout = 180 * time.Second
+
+var receiptCheckCommand = "python3"
+
+func resubmitReceiptTimeout() time.Duration {
+	v := strings.TrimSpace(os.Getenv("GT_RESUBMIT_RECEIPT_TIMEOUT"))
+	if v == "" {
+		return defaultResubmitReceiptTimeout
+	}
+	if d, err := time.ParseDuration(v); err == nil && d > 0 {
+		return d
+	}
+	if n, err := strconv.Atoi(v); err == nil && n > 0 {
+		return time.Duration(n) * time.Second
+	}
+	return defaultResubmitReceiptTimeout
+}
+
+func runKasbReceiptCheck(dir string, timeout time.Duration, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	c := exec.CommandContext(ctx, receiptCheckCommand, args...)
+	c.Dir = dir
+	start := time.Now()
+	out, err := c.CombinedOutput()
+	if err != nil {
+		name := strings.Join(args, " ")
+		if len(args) > 0 {
+			name = filepath.Base(args[0])
+			if len(args) > 1 {
+				name += " " + args[1]
+			}
+		}
+		if ctx.Err() == context.DeadlineExceeded {
+			return "", fmt.Errorf("receipt check %s timed out after %s (limit %s; raise GT_RESUBMIT_RECEIPT_TIMEOUT): %s",
+				name, time.Since(start).Round(time.Second), timeout, strings.TrimSpace(string(out)))
+		}
+		return "", fmt.Errorf("receipt check %s failed after %s: %s: %w",
+			name, time.Since(start).Round(time.Second), strings.TrimSpace(string(out)), err)
+	}
+	return strings.TrimSpace(string(out)), nil
 }
