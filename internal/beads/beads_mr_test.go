@@ -521,12 +521,12 @@ esac
 
 func TestNormalizeSQLMetadata(t *testing.T) {
 	cases := map[string]string{
-		`null`:                     "",
-		`""`:                       "",
-		`"{}"`:                     "",
-		`{}`:                       "",
-		`"{\"a\":1}"`:            `{"a":1}`,
-		`{"a":1}`:                  `{"a":1}`,
+		`null`:                      "",
+		`""`:                        "",
+		`"{}"`:                      "",
+		`{}`:                        "",
+		`"{\"a\":1}"`:               `{"a":1}`,
+		`{"a":1}`:                   `{"a":1}`,
 		`"{\"k\":\"v \\\"q\\\"\"}"`: `{"k":"v \"q\""}`,
 	}
 	for in, want := range cases {
@@ -556,3 +556,113 @@ func TestWispMRDetailMergeBlocksUsesTargetCloseReason(t *testing.T) {
 	}
 }
 
+func writeBDStub(t *testing.T, script string) {
+	t.Helper()
+	ResetBdAllowStaleCacheForTest()
+	t.Cleanup(ResetBdAllowStaleCacheForTest)
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "bd"), []byte(script), 0755); err != nil {
+		t.Fatalf("write bd stub: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+const hydrateStubPrelude = `#!/bin/sh
+if [ "${1:-}" = "--allow-stale" ]; then
+  if [ "${2:-}" = "version" ]; then echo "Error: unknown flag: --allow-stale" >&2; exit 0; fi
+  shift
+fi
+`
+
+func listRowJSON(id string) string {
+	return `{"id":"` + id + `","title":"Merge: x","description":"branch: polecat/t/` + id + `\ntarget: main\nsource_issue: gt-src\nrig: gastown\n","status":"open","priority":1,"assignee":"","created_at":"2026-06-29T00:00:00Z","updated_at":"2026-06-29T00:00:00Z","created_by":"tester","labels_csv":"gt:merge-request"}`
+}
+
+// hq-5wuvlg review: several dependency rows for one MR aggregate, with issue,
+// wisp and external targets and merge-blocks resolution by close reason.
+func TestListMergeRequestsSQLHydrateAggregatesDependencies(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses Unix shell script mock for bd")
+	}
+	dep := func(typ, issue, wisp, ext, status, closeReason string) string {
+		q := func(v string) string {
+			if v == "" {
+				return "null"
+			}
+			return `"` + v + `"`
+		}
+		return `{"id":"gt-wisp-mr","issue_type":"task","metadata":"{}","close_reason":"","closed_at":null,"dep_type":"` + typ +
+			`","dep_issue":` + q(issue) + `,"dep_wisp":` + q(wisp) + `,"dep_external":` + q(ext) +
+			`,"dep_title":"t","dep_status":` + q(status) + `,"dep_priority":null,"dep_issue_type":"task","dep_close_reason":` + q(closeReason) + `}`
+	}
+	rows := strings.Join([]string{
+		dep("blocks", "gt-open", "", "", "open", ""),
+		dep("merge-blocks", "", "gt-wisp-merged", "", "closed", "Merged in gt-wisp-z"),
+		dep("merge-blocks", "", "gt-wisp-superseded", "", "closed", "superseded by gt-wisp-q"),
+		dep("tracks", "gt-tracked", "", "", "open", ""),
+		dep("blocks", "", "", "external:other:ot-1", "", ""),
+	}, ",")
+	writeBDStub(t, hydrateStubPrelude+`case "${1:-}" in
+  list) printf '%s\n' '[]'; exit 0 ;;
+  sql)
+    case "$*" in *wisp_dependencies*) printf '%s\n' '[`+rows+`]'; exit 0 ;; esac
+    printf '%s\n' '[`+listRowJSON("gt-wisp-mr")+`]'; exit 0 ;;
+  show) echo 'bd show must not be called' >&2; exit 9 ;;
+  *) printf '%s\n' '[]'; exit 0 ;;
+esac
+`)
+	issues, err := New(t.TempDir()).ListMergeRequests(ListOptions{Label: "gt:merge-request", Status: "open", Priority: -1})
+	if err != nil {
+		t.Fatalf("ListMergeRequests: %v", err)
+	}
+	if len(issues) != 1 {
+		t.Fatalf("got %d issues", len(issues))
+	}
+	mr := issues[0]
+	if len(mr.Dependencies) != 5 || mr.DependencyCount != 5 {
+		t.Fatalf("deps %d count %d, want 5", len(mr.Dependencies), mr.DependencyCount)
+	}
+	if got := strings.Join(mr.BlockedBy, ","); got != "gt-open,gt-wisp-superseded,ot-1" {
+		t.Fatalf("BlockedBy = %q, want gt-open,gt-wisp-superseded,ot-1", got)
+	}
+	if mr.Metadata != nil {
+		t.Fatalf("empty metadata should be omitted, got %s", mr.Metadata)
+	}
+}
+
+// A wisp missing from the detail result (status changed between the two
+// queries) is hydrated by bd show; the others stay on the SQL path and order
+// is preserved.
+func TestListMergeRequestsPartialFallbackToShow(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses Unix shell script mock for bd")
+	}
+	writeBDStub(t, hydrateStubPrelude+`case "${1:-}" in
+  list) printf '%s\n' '[]'; exit 0 ;;
+  sql)
+    case "$*" in *wisp_dependencies*)
+      printf '%s\n' '[{"id":"gt-a","issue_type":"task","metadata":null,"close_reason":"","closed_at":null,"dep_type":null,"dep_issue":null,"dep_wisp":null,"dep_external":null,"dep_title":null,"dep_status":null,"dep_priority":null,"dep_issue_type":null,"dep_close_reason":null}]'
+      exit 0 ;;
+    esac
+    printf '%s\n' '[`+listRowJSON("gt-a")+`,`+listRowJSON("gt-b")+`]'; exit 0 ;;
+  show)
+    case "$*" in *gt-a*) echo 'gt-a must come from SQL' >&2; exit 9 ;; esac
+    printf '%s\n' '[{"id":"gt-b","title":"Merge: x","description":"d","status":"open","priority":1,"issue_type":"task","created_at":"2026-06-29T00:00:00Z","updated_at":"2026-06-29T00:00:00Z","ephemeral":true,"labels":["gt:merge-request"],"dependencies":[{"id":"gt-blk","status":"open","issue_type":"task","dependency_type":"blocks"}],"dependency_count":1}]'
+    exit 0 ;;
+  *) printf '%s\n' '[]'; exit 0 ;;
+esac
+`)
+	issues, err := New(t.TempDir()).ListMergeRequests(ListOptions{Label: "gt:merge-request", Status: "open", Priority: -1})
+	if err != nil {
+		t.Fatalf("ListMergeRequests: %v", err)
+	}
+	if len(issues) != 2 || issues[0].ID != "gt-a" || issues[1].ID != "gt-b" {
+		t.Fatalf("issues = %v, want gt-a then gt-b", issues)
+	}
+	if HasUnresolvedBlockers(issues[0]) || issues[0].Type != "task" {
+		t.Fatalf("gt-a from SQL: %#v", issues[0])
+	}
+	if FirstUnresolvedBlockerID(issues[1]) != "gt-blk" {
+		t.Fatalf("gt-b from bd show: %#v", issues[1])
+	}
+}

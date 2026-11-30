@@ -203,6 +203,8 @@ func runKasbReceiptCheck(dir string, timeout time.Duration, args ...string) (str
 	defer cancel()
 	c := exec.CommandContext(ctx, receiptCheckCommand, args...)
 	c.Dir = dir
+	// A child left holding the output pipe must not stretch the wait past the limit.
+	c.WaitDelay = 10 * time.Second
 	start := time.Now()
 	out, err := c.CombinedOutput()
 	if err != nil {
