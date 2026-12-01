@@ -12,6 +12,9 @@ import (
 // ran gt done keeps agent_state=working after its MR lands and its source
 // closes. With a live idle session it was counted as a working slot.
 func TestStaleWorkingAgentStateDoesNotHoldCapacity(t *testing.T) {
+	oldPrefix := inventoryRigPrefix
+	inventoryRigPrefix = func(string) string { return "kasb" }
+	t.Cleanup(func() { inventoryRigPrefix = oldPrefix })
 	running := polecatSessionSet{polecatSessionKey("kasb_core", "enclave"): "kasb-enclave"}
 	tests := []struct {
 		name        string
@@ -40,6 +43,30 @@ func TestStaleWorkingAgentStateDoesNotHoldCapacity(t *testing.T) {
 			wantWorking: 1, wantUsed: 1, wantState: polecat.StateWorking,
 		},
 		{
+			name:        "stale working with a leftover cleanup_status=clean still needs recovery",
+			fields:      &beads.AgentFields{AgentState: string(beads.AgentStateWorking), CleanupStatus: "clean"},
+			activeWork:  nil,
+			wantWorking: 0, wantUsed: 0, wantState: polecat.StateDone,
+		},
+		{
+			name:        "hook is a formula wisp the lookup cannot see: still working",
+			fields:      &beads.AgentFields{AgentState: string(beads.AgentStateWorking), HookBead: "kasb-wisp-abc12"},
+			activeWork:  nil,
+			wantWorking: 1, wantUsed: 1, wantState: polecat.StateWorking,
+		},
+		{
+			name:        "hook is a town bead the lookup cannot see: still working",
+			fields:      &beads.AgentFields{AgentState: string(beads.AgentStateWorking), HookBead: "hq-xyz12"},
+			activeWork:  nil,
+			wantWorking: 1, wantUsed: 1, wantState: polecat.StateWorking,
+		},
+		{
+			name:        "hook is another rig's bead (cross-rig sling): still working",
+			fields:      &beads.AgentFields{AgentState: string(beads.AgentStateWorking), HookBead: "bt-abc12"},
+			activeWork:  nil,
+			wantWorking: 1, wantUsed: 1, wantState: polecat.StateWorking,
+		},
+		{
 			name:        "spawning still counts before the hook is visible",
 			fields:      &beads.AgentFields{AgentState: string(beads.AgentStateSpawning)},
 			activeWork:  nil,
@@ -58,8 +85,11 @@ func TestStaleWorkingAgentStateDoesNotHoldCapacity(t *testing.T) {
 				t.Fatalf("snapshot = %+v, want working=%d used=%d", snapshot, tt.wantWorking, tt.wantUsed)
 			}
 			if tt.wantState == polecat.StateDone {
-				if !item.Disposition.NeedsRecovery || item.Disposition.Reusable {
-					t.Fatalf("stale working must need recovery (cleanup never reported), got %+v", item.Disposition)
+				if !item.Disposition.NeedsRecovery || item.Disposition.Reusable || item.Disposition.SafeToNuke {
+					t.Fatalf("stale working must need recovery and be neither reusable nor safe to nuke, got %+v", item.Disposition)
+				}
+				if snapshot.ReusableIdle != 0 || snapshot.RecoveryBlocked != 1 {
+					t.Fatalf("snapshot = %+v, want one recovery-blocked, none reusable", snapshot)
 				}
 				if !strings.Contains(strings.Join(item.Disposition.Blockers, ";"), "stale") {
 					t.Fatalf("blockers %v should name the stale agent_state", item.Disposition.Blockers)

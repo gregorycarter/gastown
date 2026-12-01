@@ -2,8 +2,10 @@ package cmd
 
 import (
 	"fmt"
+	"github.com/steveyegge/gastown/internal/workspace"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/steveyegge/gastown/internal/beads"
 	"github.com/steveyegge/gastown/internal/polecat"
@@ -115,7 +117,7 @@ func buildPolecatInventoryItemFromEvidence(rigName, polecatName string, fields *
 	staleWorking := false
 	if !activeWorkEvidence.BlocksCleanup && fields != nil {
 		agentState := beads.AgentState(strings.TrimSpace(fields.AgentState))
-		if agentState == beads.AgentStateWorking {
+		if agentState == beads.AgentStateWorking && staleWorkingProvable(rigName, fields.HookBead) {
 			staleWorking = true
 			item.State = polecat.StateDone
 		} else {
@@ -152,10 +154,54 @@ func buildPolecatInventoryItemFromEvidence(rigName, polecatName string, fields *
 	input.State = item.State
 	item.Disposition = polecat.DecideWorkstate(input)
 	if staleWorking {
-		item.Disposition.CountsTowardCapacity = false
-		item.Disposition.Blockers = append(item.Disposition.Blockers, "agent_state=working with no open work (stale; gt done never ran)")
+		// Stale is never reusable or safe to nuke on its own: a reused polecat can
+		// still carry cleanup_status=clean from an earlier gt done (review).
+		d := &item.Disposition
+		d.Verdict = polecat.WorkstateVerdictNeedsRecovery
+		if d.Reason == "" {
+			d.Reason = "stale-agent-state"
+		}
+		d.NeedsRecovery = true
+		d.Reusable = false
+		d.SafeToNuke = false
+		d.ReuseStatus = "idle-recovery-needed"
+		d.CountsTowardCapacity = false
+		d.Blockers = append(d.Blockers, "agent_state=working with no open work (stale; gt done never ran)")
 	}
 	return item
+}
+
+// staleWorkingProvable reports whether "no open or hooked assigned work" proves
+// the polecat's work is gone. The lookup reads only this rig's non-ephemeral
+// beads by assignee, so it proves nothing when the agent's hook is a wisp
+// (formula sling), a town (hq-) bead, or another rig's bead: those keep the
+// old accounting (review of hq-fegsgr).
+func staleWorkingProvable(rigName, hookBead string) bool {
+	hook := strings.TrimSpace(hookBead)
+	if hook == "" || hook == "null" {
+		return true
+	}
+	if strings.Contains(hook, "-wisp-") || strings.Contains(hook, "-wfs-") {
+		return false
+	}
+	prefix := inventoryRigPrefix(rigName)
+	return prefix != "" && strings.HasPrefix(hook, prefix+"-")
+}
+
+var inventoryRigPrefixCache sync.Map
+
+// inventoryRigPrefix resolves a rig's bead prefix from the town routes, cached
+// per process. "" (unknown) makes staleWorkingProvable conservative.
+var inventoryRigPrefix = func(rigName string) string {
+	if v, ok := inventoryRigPrefixCache.Load(rigName); ok {
+		return v.(string)
+	}
+	prefix := ""
+	if townRoot, err := workspace.FindFromCwd(); err == nil && townRoot != "" {
+		prefix = strings.TrimSuffix(strings.TrimSpace(beads.GetPrefixForRig(townRoot, rigName)), "-")
+	}
+	inventoryRigPrefixCache.Store(rigName, prefix)
+	return prefix
 }
 
 var polecatSummaryWorkStatuses = []beads.IssueStatus{
