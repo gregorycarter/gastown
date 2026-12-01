@@ -1771,16 +1771,27 @@ func runBlockedWorkQuery(beadsDir string, ids []string) ([]byte, error) {
 // scoped result equals the full one filtered, and nothing but preservedPrerequisiteCounts
 // reads entries beyond them. That ranking only counts Hisn sources and walks only hisn-
 // blockers, so a database queried for any hisn- ID keeps the full scan.
+//
+// Each ID goes in its own --id. Our patched bd (installed-bd-20261130T0413Z) splits a
+// comma-joined value, but upstream `bd blocked --id` is exact (beads PR 8670): a joined
+// value matches nothing (or, once refused, errors without the unknown-flag fallback), and
+// the scheduler would read "none blocked" and dispatch blocked beads. A repeated flag means
+// the same set to both. Blank IDs are dropped: upstream refuses an empty --id value.
 func scopedBlockedArgs(ids []string) ([]string, bool) {
-	if len(ids) == 0 {
-		return nil, false
-	}
+	args := []string{"blocked", "--json"}
 	for _, id := range ids {
 		if strings.HasPrefix(id, "hisn-") {
 			return nil, false
 		}
+		if strings.TrimSpace(id) == "" {
+			continue
+		}
+		args = append(args, "--id", strings.TrimSpace(id))
 	}
-	return []string{"blocked", "--json", "--id", strings.Join(ids, ",")}, true
+	if len(args) == 2 {
+		return nil, false
+	}
+	return args, true
 }
 
 // isUnknownBlockedIDFlag recognises a bd that predates `bd blocked --id`. ZFC exception:

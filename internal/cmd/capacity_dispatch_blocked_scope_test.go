@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -16,12 +17,24 @@ import (
 // Hisn preserved-prerequisite ranking needs the whole graph.
 func TestScopedBlockedArgs(t *testing.T) {
 	args, ok := scopedBlockedArgs([]string{"kasb-a1", "kasb-b2.3", "kasb-wisp-x9"})
-	if !ok || !reflect.DeepEqual(args, []string{"blocked", "--json", "--id", "kasb-a1,kasb-b2.3,kasb-wisp-x9"}) {
-		t.Fatalf("scoped args = %v, %v", args, ok)
+	// One --id per ID: upstream bd's --id is exact and never splits a comma-joined value.
+	want := []string{"blocked", "--json", "--id", "kasb-a1", "--id", "kasb-b2.3", "--id", "kasb-wisp-x9"}
+	if !ok || !reflect.DeepEqual(args, want) {
+		t.Fatalf("scoped args = %v, %v; want %v", args, ok, want)
+	}
+	for _, a := range args {
+		if strings.Contains(a, ",") {
+			t.Fatalf("no --id value may carry a comma: %v", args)
+		}
+	}
+	// Blank IDs are dropped (upstream refuses an empty --id); only blanks means the full scan.
+	if args, ok := scopedBlockedArgs([]string{"", "kasb-a1", "  "}); !ok || !reflect.DeepEqual(args, []string{"blocked", "--json", "--id", "kasb-a1"}) {
+		t.Fatalf("blank ids: args = %v, %v", args, ok)
 	}
 	for name, ids := range map[string][]string{
 		"no ids":          nil,
 		"empty":           {},
+		"only blanks":     {"", " "},
 		"hisn id":         {"hisn-abc"},
 		"mixed with hisn": {"kasb-a1", "hisn-abc"},
 	} {
