@@ -42,6 +42,49 @@ func kasbResubmittedDescription(mr *beads.Issue, head string) (string, error) {
 	return strings.Join(lines, "\n"), nil
 }
 
+// kasbResubmitUpdateArgs builds the bd update that resubmits a recovered MR and
+// the status the MR must have afterwards. It clears only the recovery hold
+// (needs-rebase, or needs-repair for a same-MR repair).
+//
+// A staging-held MR stays blocked. The lander and the staging batcher both
+// read a staging hold as status blocked plus the staging-hold label; the
+// batcher stages only blocked staging-hold MRs, and the lander releases the
+// hold (and reopens the MR) once the source is staging-approved. Reopening it
+// here left "open + staging-hold", a state no owner reads: kasb-wisp-rz54vf
+// sat in it for 26 h after a resubmit on 30 Nov 2026.
+func kasbResubmitUpdateArgs(mr *beads.Issue, mrID, kind string) ([]string, string) {
+	holdLabel := "needs-rebase"
+	if kind == "same-mr-repair" {
+		holdLabel = "needs-repair"
+	}
+	wantStatus := "open"
+	update := []string{"update", mrID, "--if-status=blocked"}
+	if beads.HasLabel(mr, "staging-hold") {
+		wantStatus = "blocked"
+	} else {
+		update = append(update, "--status=open")
+	}
+	update = append(update, "--remove-label="+holdLabel, "--unset-metadata=delivery_recovery", "--body-file=-")
+	if kind == "same-mr-repair" {
+		update = append(update, "--unset-metadata=correction_reason")
+	}
+	return update, wantStatus
+}
+
+// kasbResubmitStatusConfirmed checks the MR's status after the resubmit wrote
+// it. A staging-held MR must still be blocked, unless the lander released its
+// staging-hold in between (the new head a pure rebase of the approved one):
+// then it is open without the label, which is also a correct outcome.
+func kasbResubmitStatusConfirmed(mr *beads.Issue, wantStatus string) bool {
+	if mr == nil {
+		return false
+	}
+	if mr.Status == wantStatus {
+		return true
+	}
+	return wantStatus == "blocked" && mr.Status == "open" && !beads.HasLabel(mr, "staging-hold")
+}
+
 func init() {
 	mqCmd.AddCommand(&cobra.Command{Use: "resubmit-recovery <rig> <mr-id>", Short: "Reopen the original Kasb MR after verifying its new patch receipt", Args: cobra.ExactArgs(2), RunE: func(cmd *cobra.Command, args []string) error {
 		if args[0] != "kasb_core" {
@@ -150,14 +193,7 @@ func init() {
 				fmt.Fprintf(cmd.OutOrStdout(), "Retired the earlier async preflight run for %s@%s; the verified receipt proves this head.\n", r.Source, head)
 			}
 		}
-		holdLabel := "needs-rebase"
-		if r.Kind == "same-mr-repair" {
-			holdLabel = "needs-repair"
-		}
-		update := []string{"update", r.MR, "--if-status=blocked", "--status=open", "--remove-label=" + holdLabel, "--unset-metadata=delivery_recovery", "--body-file=-"}
-		if r.Kind == "same-mr-repair" {
-			update = append(update, "--unset-metadata=correction_reason")
-		}
+		update, wantStatus := kasbResubmitUpdateArgs(fresh.MR, r.MR, r.Kind)
 		err = BdCmd(update...).Stdin(strings.NewReader(description)).Dir(root).WithBeadsDir(beads.ResolveBeadsDir(filepath.Join(town, r.Rig))).WithAutoCommit().Run()
 		if err != nil {
 			return err
@@ -167,8 +203,12 @@ func init() {
 			return err
 		}
 		f := beads.ParseMRFields(confirmed)
-		if confirmed.Status != "open" || f == nil || f.CommitSHA != head || f.SourceIssue != r.Source || f.Branch != r.Branch {
+		if !kasbResubmitStatusConfirmed(confirmed, wantStatus) || f == nil || f.CommitSHA != head || f.SourceIssue != r.Source || f.Branch != r.Branch {
 			return fmt.Errorf("resubmission unconfirmed; preserve and inspect")
+		}
+		if confirmed.Status == "blocked" {
+			fmt.Fprintf(cmd.OutOrStdout(), "Resubmitted original MR %s at %s; it stays blocked under staging-hold until staging approves its source. Run gt done to finish the existing source.\n", r.MR, head)
+			return nil
 		}
 		fmt.Fprintf(cmd.OutOrStdout(), "Reopened original MR %s at %s; run gt done to finish the existing source.\n", r.MR, head)
 		return nil
