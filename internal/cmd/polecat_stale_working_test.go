@@ -32,7 +32,7 @@ func TestStaleWorkingAgentStateDoesNotHoldCapacity(t *testing.T) {
 		},
 		{
 			name:        "stale working: assigned issue already closed",
-			fields:      &beads.AgentFields{AgentState: string(beads.AgentStateWorking)},
+			fields:      &beads.AgentFields{AgentState: string(beads.AgentStateWorking), HookBead: "kasb-ckxi6"},
 			activeWork:  &beads.Issue{ID: "kasb-ckxi6", Status: string(beads.StatusClosed), Assignee: "kasb_core/polecats/enclave"},
 			wantWorking: 0, wantUsed: 0, wantState: polecat.StateDone,
 		},
@@ -44,9 +44,15 @@ func TestStaleWorkingAgentStateDoesNotHoldCapacity(t *testing.T) {
 		},
 		{
 			name:        "stale working with a leftover cleanup_status=clean still needs recovery",
-			fields:      &beads.AgentFields{AgentState: string(beads.AgentStateWorking), CleanupStatus: "clean"},
+			fields:      &beads.AgentFields{AgentState: string(beads.AgentStateWorking), HookBead: "kasb-9oupz.106.2", CleanupStatus: "clean"},
 			activeWork:  nil,
 			wantWorking: 0, wantUsed: 0, wantState: polecat.StateDone,
+		},
+		{
+			name:        "empty hook (standalone formula sling, wisp created after spawn): still working",
+			fields:      &beads.AgentFields{AgentState: string(beads.AgentStateWorking)},
+			activeWork:  nil,
+			wantWorking: 1, wantUsed: 1, wantState: polecat.StateWorking,
 		},
 		{
 			name:        "hook is a formula wisp the lookup cannot see: still working",

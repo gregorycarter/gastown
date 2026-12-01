@@ -2,13 +2,13 @@ package cmd
 
 import (
 	"fmt"
-	"github.com/steveyegge/gastown/internal/workspace"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/steveyegge/gastown/internal/beads"
 	"github.com/steveyegge/gastown/internal/polecat"
+	"github.com/steveyegge/gastown/internal/workspace"
 )
 
 const polecatSessionKeySep = "\x00"
@@ -172,14 +172,18 @@ func buildPolecatInventoryItemFromEvidence(rigName, polecatName string, fields *
 }
 
 // staleWorkingProvable reports whether "no open or hooked assigned work" proves
-// the polecat's work is gone. The lookup reads only this rig's non-ephemeral
+// the polecat's work is gone: only when hook_bead names a plain bead of this
+// rig that the lookup would have returned had it still been open. The lookup reads only this rig's non-ephemeral
 // beads by assignee, so it proves nothing when the agent's hook is a wisp
 // (formula sling), a town (hq-) bead, or another rig's bead: those keep the
 // old accounting (review of hq-fegsgr).
 func staleWorkingProvable(rigName, hookBead string) bool {
 	hook := strings.TrimSpace(hookBead)
 	if hook == "" || hook == "null" {
-		return true
+		// A formula sling spawns with an empty hook_bead (the wisp is created
+		// after spawn) and its only work is an ephemeral wisp the lookup cannot
+		// see, so an empty hook proves nothing (second review).
+		return false
 	}
 	if strings.Contains(hook, "-wisp-") || strings.Contains(hook, "-wfs-") {
 		return false
