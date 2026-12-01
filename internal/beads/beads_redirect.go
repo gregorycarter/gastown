@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // ResolveBeadsDir returns the actual beads directory, following any redirect.
@@ -509,7 +510,9 @@ func strayBeadsDirReplacement(workDir, beadsDir string) string {
 		return ""
 	}
 	if up := findBeadsDatabaseAbove(workDir); up != "" {
-		fmt.Fprintf(os.Stderr, "Warning: %s holds no beads database; using %s\n", beadsDir, up)
+		if _, seen := strayBeadsWarned.LoadOrStore(beadsDir, true); !seen {
+			fmt.Fprintf(os.Stderr, "Warning: %s holds no beads database; using %s\n", beadsDir, up)
+		}
 		return up
 	}
 	return ""
@@ -526,7 +529,8 @@ func isStrayBeadsDir(dir string) bool {
 		return false
 	}
 	entries, err := os.ReadDir(dir)
-	if err != nil {
+	if err != nil || len(entries) == 0 {
+		// An empty .beads may be a bd init in progress: not stray.
 		return false
 	}
 	for _, e := range entries {
@@ -538,6 +542,9 @@ func isStrayBeadsDir(dir string) bool {
 	}
 	return true
 }
+
+// strayBeadsWarned keeps the stray-dir warning to once per directory per process.
+var strayBeadsWarned sync.Map
 
 // findBeadsDatabaseAbove returns the resolved beads directory of the nearest
 // ancestor of workDir whose .beads is a database (following its redirect), or

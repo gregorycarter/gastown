@@ -31,6 +31,13 @@ func TestResolveBeadsDirIgnoresStrayAuditLocksDir(t *testing.T) {
 	writeFile(t, filepath.Join(rigDB, "config.yaml"), "prefix: kasb\n")
 	work := mkdirAll(t, root, "mayor", "rig")
 
+	// An empty local .beads (bd init in progress) is not stray.
+	empty := mkdirAll(t, root, "initing")
+	mkdirAll(t, empty, ".beads")
+	if got := ResolveBeadsDir(empty); got != filepath.Join(empty, ".beads") {
+		t.Fatalf("empty .beads: got %s, want local", got)
+	}
+
 	// No local .beads at all: unchanged (the would-be local path).
 	if got := ResolveBeadsDir(work); got != filepath.Join(work, ".beads") {
 		t.Fatalf("absent local .beads: got %s, want the local path (unchanged behaviour)", got)
