@@ -103,8 +103,24 @@ func buildPolecatInventoryItemFromEvidence(rigName, polecatName string, fields *
 		input.ActiveMR = item.ActiveMR
 	}
 
+	// hq-fegsgr: agent_state=working with NO open or hooked assigned work (the
+	// lookup succeeded; a lookup error arrives as blocking evidence) is stale.
+	// It happens when a polecat submitted with `gt mq submit --no-cleanup` and
+	// never ran gt done: the MR landed, the source closed, and agent_state
+	// stayed "working" with a live idle session. Counting it as working held
+	// 2 of 7 slots for 30-60 min on 1 Dec. Treat it as a completed polecat
+	// whose session should have exited: done, needing recovery (cleanup was
+	// never reported), and not an execution slot. Reuse still re-decides
+	// from live git state under the polecat lock. "spawning" keeps counting.
+	staleWorking := false
 	if !activeWorkEvidence.BlocksCleanup && fields != nil {
-		activeWorkEvidence = assessPolecatAgentStateWork(beads.AgentState(strings.TrimSpace(fields.AgentState)))
+		agentState := beads.AgentState(strings.TrimSpace(fields.AgentState))
+		if agentState == beads.AgentStateWorking {
+			staleWorking = true
+			item.State = polecat.StateDone
+		} else {
+			activeWorkEvidence = assessPolecatAgentStateWork(agentState)
+		}
 	}
 
 	if activeWorkEvidence.BlocksCleanup {
@@ -135,6 +151,10 @@ func buildPolecatInventoryItemFromEvidence(rigName, polecatName string, fields *
 
 	input.State = item.State
 	item.Disposition = polecat.DecideWorkstate(input)
+	if staleWorking {
+		item.Disposition.CountsTowardCapacity = false
+		item.Disposition.Blockers = append(item.Disposition.Blockers, "agent_state=working with no open work (stale; gt done never ran)")
+	}
 	return item
 }
 
