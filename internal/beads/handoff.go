@@ -217,8 +217,13 @@ func (b *Beads) CloseStaleHookedMailBeads(agentID string) (int, error) {
 // Returns a cleanup function that releases the lock.
 // Lock files are stored in <beadsDir>/locks/<beadID>.flock.
 func (b *Beads) lockBead(beadID string) (func(), error) {
-	locksDir := filepath.Join(b.getResolvedBeadsDir(), "locks")
-	if err := os.MkdirAll(locksDir, 0755); err != nil {
+	beadsDir, err := b.existingBeadsDirForWrite()
+	if err != nil {
+		return nil, fmt.Errorf("bead lock: %w", err)
+	}
+	locksDir := filepath.Join(beadsDir, "locks")
+	// Mkdir, not MkdirAll: the beads directory must already exist (hq-dysrcl).
+	if err := os.Mkdir(locksDir, 0755); err != nil && !os.IsExist(err) {
 		return nil, fmt.Errorf("creating locks directory: %w", err)
 	}
 	lockPath := filepath.Join(locksDir, beadID+".flock")

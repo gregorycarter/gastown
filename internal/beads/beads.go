@@ -665,6 +665,16 @@ func (b *Beads) getResolvedBeadsDir() string {
 	return ResolveBeadsDir(b.workDir)
 }
 
+// existingBeadsDirForWrite is where gt itself writes files beside the beads
+// database (audit log, bead locks). It never creates a .beads directory
+// (hq-dysrcl).
+func (b *Beads) existingBeadsDirForWrite() (string, error) {
+	if b.beadsDir != "" {
+		return ExistingBeadsDatabaseDir(b.beadsDir)
+	}
+	return ExistingBeadsDatabaseDir(b.workDir)
+}
+
 // targetBeadsDirForCreate returns the database a create operation should use.
 // Rig is authoritative for MR/conflict-task creates; otherwise parent-prefixed
 // children should land beside their parent so bd can resolve the relationship.

@@ -84,7 +84,11 @@ func (b *Beads) DetachMoleculeWithAudit(pinnedBeadID string, opts DetachOptions)
 // The audit log is stored in the resolved .beads directory as audit.log in JSONL format.
 // This follows any beads redirect so audit entries go to the correct location.
 func (b *Beads) LogDetachAudit(entry DetachAuditEntry) (retErr error) {
-	auditPath := filepath.Join(b.getResolvedBeadsDir(), "audit.log")
+	beadsDir, err := b.existingBeadsDirForWrite()
+	if err != nil {
+		return fmt.Errorf("audit log: %w", err)
+	}
+	auditPath := filepath.Join(beadsDir, "audit.log")
 
 	// Marshal entry to JSON
 	data, err := json.Marshal(entry)

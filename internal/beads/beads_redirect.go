@@ -35,7 +35,11 @@ func ResolveBeadsDir(workDir string) string {
 	// Check for redirect file
 	data, err := os.ReadFile(redirectPath) //nolint:gosec // G304: path is constructed internally
 	if err != nil {
-		// No redirect, use local .beads
+		// No redirect, use local .beads — unless it is a stray directory with
+		// no database (hq-dysrcl), in which case resolve upward as bd -C does.
+		if up := strayBeadsDirReplacement(workDir, beadsDir); up != "" {
+			return up
+		}
 		return beadsDir
 	}
 
@@ -478,4 +482,95 @@ func rigHasOwnDB(rigBeadsPath string) bool {
 		return false
 	}
 	return meta.DoltDatabase != ""
+}
+
+// IsBeadsDatabaseDir reports whether dir is a real beads directory: it holds
+// metadata.json or config.yaml, or a redirect to one. An empty or stray .beads
+// (for example one created only to hold audit.log or locks/) is not.
+func IsBeadsDatabaseDir(dir string) bool {
+	for _, name := range []string{"metadata.json", "config.yaml", "redirect"} {
+		if fi, err := os.Stat(filepath.Join(dir, name)); err == nil && !fi.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+// strayBeadsDirReplacement handles hq-dysrcl: on 1 Dec 2026 a polecat nuke's
+// molecule burn wrote audit.log and locks/ into kasb_core/mayor/rig/.beads, a
+// directory that did not exist (the rig's database is kasb_core/.beads). From
+// then on gt resolved the rig to that empty directory and the scheduler failed
+// with "no beads database found". When the local .beads EXISTS but is not a
+// database, the nearest ancestor .beads that is one wins, as bd -C resolves it.
+// It returns "" when there is no stray dir or no ancestor database, so the
+// caller keeps its previous behaviour.
+func strayBeadsDirReplacement(workDir, beadsDir string) string {
+	if !isStrayBeadsDir(beadsDir) {
+		return ""
+	}
+	if up := findBeadsDatabaseAbove(workDir); up != "" {
+		fmt.Fprintf(os.Stderr, "Warning: %s holds no beads database; using %s\n", beadsDir, up)
+		return up
+	}
+	return ""
+}
+
+// isStrayBeadsDir reports whether dir is an existing .beads holding no
+// database and nothing but gt's own side files (audit.log, locks/), the exact
+// shape gt's writers used to create. A project .beads that only carries
+// formulas/ (repo checkouts) is NOT stray: formula lookup and publication read
+// it locally.
+func isStrayBeadsDir(dir string) bool {
+	fi, err := os.Stat(dir)
+	if err != nil || !fi.IsDir() || IsBeadsDatabaseDir(dir) {
+		return false
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		switch e.Name() {
+		case "audit.log", "locks":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// findBeadsDatabaseAbove returns the resolved beads directory of the nearest
+// ancestor of workDir whose .beads is a database (following its redirect), or
+// "" if there is none.
+func findBeadsDatabaseAbove(workDir string) string {
+	dir := filepath.Clean(workDir)
+	for {
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+		candidate := filepath.Join(dir, ".beads")
+		if IsBeadsDatabaseDir(candidate) {
+			return ResolveBeadsDir(dir)
+		}
+	}
+}
+
+// ExistingBeadsDatabaseDir returns where a gt-side writer (audit log, bead
+// locks) may write for workDir: the resolved beads directory if it is a real
+// database, else the nearest ancestor database. It never creates a .beads
+// directory; it returns an error when no database exists.
+func ExistingBeadsDatabaseDir(workDir string) (string, error) {
+	resolved := ResolveBeadsDir(workDir)
+	if IsBeadsDatabaseDir(resolved) {
+		return resolved, nil
+	}
+	if filepath.Base(workDir) == ".beads" {
+		workDir = filepath.Dir(workDir)
+	}
+	if up := findBeadsDatabaseAbove(workDir); up != "" {
+		return up, nil
+	}
+	return "", fmt.Errorf("no beads database at or above %s (not creating one)", workDir)
 }
