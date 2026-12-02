@@ -52,6 +52,22 @@ type polecatCapacitySnapshot struct {
 	// held MRs included. It feeds the WIP backstop (max_open_mrs).
 	OpenMRByRig  map[string]int `json:"open_mr_by_rig,omitempty"`
 	capacityUsed int
+	// idleByRig names, per rig, the polecats this snapshot classified as not
+	// using a slot (pending MR, reusable idle, non-counting recovery). The
+	// explicit per-rig cap skips their live sessions so it cannot disagree
+	// with the town count (rust, 2 Dec 2026: done with an open MR, its
+	// session still alive, rig cap 7/7 while status showed 1 free).
+	idleByRig map[string]map[string]bool
+}
+
+func (s *polecatCapacitySnapshot) markIdle(rigName, polecatName string) {
+	if s.idleByRig == nil {
+		s.idleByRig = make(map[string]map[string]bool)
+	}
+	if s.idleByRig[rigName] == nil {
+		s.idleByRig[rigName] = make(map[string]bool)
+	}
+	s.idleByRig[rigName][polecatName] = true
 }
 
 // wipRigs returns every rig that has a pending or open MR, sorted.
@@ -354,7 +370,7 @@ func acquirePolecatAdmission(townRoot, rigName, beadID, operation string) (*pole
 	// Explicit local per-rig limits share the town reservation lock. A town
 	// cap increase must never increase Hisn's independently configured cap.
 	if rigMax > 0 {
-		used, err := occupiedRigAdmissionSlots(townRoot, rigName)
+		used, err := occupiedRigAdmissionSlots(townRoot, rigName, snapshot.idleByRig[rigName])
 		if err != nil {
 			return nil, snapshot, err
 		}
@@ -413,7 +429,11 @@ func configuredRigAdmissionMax(townRoot, rigName string) (int, error) {
 	return int(number), nil
 }
 
-func occupiedRigAdmissionSlots(townRoot, rigName string) (int, error) {
+// occupiedRigAdmissionSlots counts the rig's live polecat sessions plus its
+// reservations. A session whose polecat the town snapshot classified as not
+// using a slot (idle) is skipped; every other session counts, including one
+// with no polecat directory or one the snapshot never saw (town cap off).
+func occupiedRigAdmissionSlots(townRoot, rigName string, idle map[string]bool) (int, error) {
 	registry, err := session.BuildPrefixRegistryFromFile(filepath.Join(townRoot, "mayor", "rigs.json"))
 	if err != nil {
 		return 0, err
@@ -428,7 +448,7 @@ func occupiedRigAdmissionSlots(townRoot, rigName string) (int, error) {
 	used := 0
 	for _, name := range names {
 		identity, err := session.ParseSessionNameWithRegistry(name, registry)
-		if err == nil && identity.Role == session.RolePolecat && identity.Rig == rigName {
+		if err == nil && identity.Role == session.RolePolecat && identity.Rig == rigName && !idle[identity.Name] {
 			used++
 		}
 	}
@@ -606,7 +626,11 @@ func listPolecatDirectoryNames(rigPath string) ([]string, error) {
 // (countRigActiveMRs).
 func applyAgentFieldsToCapacitySnapshot(snapshot *polecatCapacitySnapshot, rigName, polecatName string, fields *beads.AgentFields, activeWork *beads.Issue, sessions polecatSessionSet) string {
 	item := buildPolecatInventoryItem(rigName, polecatName, fields, activeWork, sessions)
+	before := snapshot.capacityUsed
 	applyWorkstateDispositionToCapacitySnapshot(snapshot, item.State, item.Disposition)
+	if snapshot.capacityUsed == before {
+		snapshot.markIdle(rigName, polecatName)
+	}
 	return item.ActiveMR
 }
 
