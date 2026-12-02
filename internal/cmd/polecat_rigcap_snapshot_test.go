@@ -12,7 +12,7 @@ import (
 // one slot free. rust was done with an open MR (idle-pr-open, not counted by
 // the town) but its tmux session was still alive, and the rig cap counted every
 // live session. The rig cap now skips the sessions of polecats the snapshot
-// classified as not using a slot.
+// saw running and classified as not using a slot.
 
 func TestCapacitySnapshotMarksOnlyNonCountingPolecatsIdle(t *testing.T) {
 	live := polecatSessionSet{polecatSessionKey("kasb_core", "rust"): "kasb-rust"}
