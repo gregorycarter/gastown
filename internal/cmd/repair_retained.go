@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/steveyegge/gastown/internal/asyncpreflight"
 	"github.com/steveyegge/gastown/internal/beads"
 	"github.com/steveyegge/gastown/internal/session"
 )
@@ -82,6 +83,12 @@ func parkedBehindOwnMR(issue *beads.Issue) bool {
 	return false
 }
 
+// repairWorktreeAsyncPreflight reports an async preflight that may still be
+// using worktree (empty when none). A variable so tests can stub it.
+var repairWorktreeAsyncPreflight = func(rigPath, worktree string) (string, error) {
+	return asyncpreflight.ActiveForWorktree(rigPath, worktree, time.Now())
+}
+
 // restoreRepairWorkerBranch puts an idle original worker's worktree back on
 // the branch of the MR it must repair. A polecat that finished the MR and was
 // then reused for other work keeps that other branch checked out, so the
@@ -113,6 +120,16 @@ func restoreRepairWorkerBranch(town, rigName string, mr *beads.Issue, ops mqResu
 	running, err := ops.running(session.PolecatSessionName(spec.Prefix, f.Worker))
 	if err != nil || running {
 		return fmt.Errorf("worker session is live or unknown")
+	}
+	// hq-9cssx0: after gt done --async-preflight the worker has no session and a
+	// clean worktree, but a detached preflight is still running in it. Switching
+	// branches moves HEAD under that run and voids it (kasb-r36za.10 on guzzle,
+	// kasb-ank3t.2.4 on pipboy, 1 Dec). Wait until no preflight owns the worktree;
+	// an unreadable young marker fails closed, as sandbox reclamation does.
+	if reason, err := repairWorktreeAsyncPreflight(filepath.Join(town, rigName), root); err != nil {
+		return fmt.Errorf("async preflight state unknown for the worker worktree: %v", err)
+	} else if reason != "" {
+		return fmt.Errorf("worker worktree is in use by an async preflight (%s)", reason)
 	}
 	if status, err := ops.git(root, "status", "--porcelain"); err != nil || status != "" {
 		return fmt.Errorf("worker worktree is not clean")
