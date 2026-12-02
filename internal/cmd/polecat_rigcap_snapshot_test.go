@@ -15,22 +15,30 @@ import (
 // classified as not using a slot.
 
 func TestCapacitySnapshotMarksOnlyNonCountingPolecatsIdle(t *testing.T) {
+	live := polecatSessionSet{polecatSessionKey("kasb_core", "rust"): "kasb-rust"}
+	none := polecatSessionSet{}
+	hooked := &beads.Issue{ID: "kasb-work", Status: string(beads.StatusHooked), Assignee: "kasb_core/polecats/rust"}
 	cases := []struct {
 		name       string
 		fields     *beads.AgentFields
 		activeWork *beads.Issue
+		sessions   polecatSessionSet
 		idle       bool
 	}{
-		{"pending mr (rust)", &beads.AgentFields{AgentState: string(beads.AgentStateIdle), CleanupStatus: "clean", ActiveMR: "kasb-wisp-j3rucn"}, nil, true},
-		{"clean idle", &beads.AgentFields{AgentState: string(beads.AgentStateIdle), CleanupStatus: "clean"}, nil, true},
-		{"push failed recovery", &beads.AgentFields{AgentState: string(beads.AgentStateIdle), CleanupStatus: "clean", ActiveMR: "kasb-wisp-x", PushFailed: true}, nil, false},
-		{"active work", &beads.AgentFields{AgentState: string(beads.AgentStateIdle), CleanupStatus: "clean"},
-			&beads.Issue{ID: "kasb-work", Status: string(beads.StatusOpen), Assignee: "kasb_core/polecats/rust"}, false},
+		{"pending mr, live session (rust)", &beads.AgentFields{AgentState: string(beads.AgentStateDone), CleanupStatus: "clean", ActiveMR: "kasb-wisp-j3rucn"}, nil, live, true},
+		{"clean idle, live session", &beads.AgentFields{AgentState: string(beads.AgentStateIdle), CleanupStatus: "clean"}, nil, live, true},
+		{"push failed recovery, live session", &beads.AgentFields{AgentState: string(beads.AgentStateIdle), CleanupStatus: "clean", ActiveMR: "kasb-wisp-x", PushFailed: true}, nil, live, false},
+		{"working, live session", &beads.AgentFields{AgentState: string(beads.AgentStateWorking), CleanupStatus: "clean"}, hooked, live, false},
+		// No session yet: a spawn or reuse may start one after the snapshot's
+		// tmux listing; the rig cap's own listing must still count it.
+		{"spawning, no session", &beads.AgentFields{AgentState: string(beads.AgentStateSpawning), CleanupStatus: "clean"}, hooked, none, false},
+		{"pending mr, no session", &beads.AgentFields{AgentState: string(beads.AgentStateDone), CleanupStatus: "clean", ActiveMR: "kasb-wisp-j3rucn"}, nil, none, false},
+		{"clean idle, session unknown", &beads.AgentFields{AgentState: string(beads.AgentStateIdle), CleanupStatus: "clean"}, nil, nil, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			snapshot := polecatCapacitySnapshot{}
-			applyAgentFieldsToCapacitySnapshot(&snapshot, "kasb_core", "rust", tc.fields, tc.activeWork, nil)
+			applyAgentFieldsToCapacitySnapshot(&snapshot, "kasb_core", "rust", tc.fields, tc.activeWork, tc.sessions)
 			if got := snapshot.idleByRig["kasb_core"]["rust"]; got != tc.idle {
 				t.Fatalf("idle = %v, want %v (snapshot %+v)", got, tc.idle, snapshot)
 			}

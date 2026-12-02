@@ -628,7 +628,11 @@ func applyAgentFieldsToCapacitySnapshot(snapshot *polecatCapacitySnapshot, rigNa
 	item := buildPolecatInventoryItem(rigName, polecatName, fields, activeWork, sessions)
 	before := snapshot.capacityUsed
 	applyWorkstateDispositionToCapacitySnapshot(snapshot, item.State, item.Disposition)
-	if snapshot.capacityUsed == before {
+	// Only a session the snapshot saw running and still judged non-counting is
+	// idle. A polecat with no session yet (spawning, or about to be reused) is
+	// never marked, so a session that starts after the snapshot's tmux listing
+	// still counts in the rig cap's own, later listing.
+	if snapshot.capacityUsed == before && item.SessionRunning {
 		snapshot.markIdle(rigName, polecatName)
 	}
 	return item.ActiveMR
