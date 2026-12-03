@@ -795,6 +795,9 @@ func (m *Manager) PostMergeMR(mr *MergeRequest) (*PostMergeResult, error) {
 	return m.postMergeMR(b, mr)
 }
 
+// closeCleanupWispsForBranch is a seam so tests never reach a real bd.
+var closeCleanupWispsForBranch = witness.CloseCleanupWispsForBranch
+
 func (m *Manager) postMergeMR(b *beads.Beads, mr *MergeRequest) (*PostMergeResult, error) {
 	workBeadID := resolveMergedWorkBead(b.ForAgentBead(), mergedWorkBeadCloseRequest{
 		MRID:        mr.ID,
@@ -859,6 +862,21 @@ func (m *Manager) postMergeMR(b *beads.Beads, mr *MergeRequest) (*PostMergeResul
 	result.SourceIssueID = sourceResult.WorkBeadID
 	result.SourceIssueClosed = sourceResult.Closed
 	result.SourceIssueNotFound = sourceResult.NotFound
+
+	// kasb-6hnw9: the branch landed, so the witness's cleanup wisps for it are
+	// done. Nothing else closes them (the MERGED-mail path is formula-only and a
+	// rig landing through "gt mq post-merge" never sends it). Best effort: a
+	// merge must not fail because a wisp could not be closed.
+	if mr.Branch != "" {
+		reason := fmt.Sprintf("Branch %s landed (MR %s merged)", mr.Branch, mr.ID)
+		closed, err := closeCleanupWispsForBranch(m.workDir, mr.Branch, reason)
+		if err != nil {
+			_, _ = fmt.Fprintf(m.output, "Warning: could not close cleanup wisps for %s: %v\n", mr.Branch, err)
+		}
+		if len(closed) > 0 {
+			_, _ = fmt.Fprintf(m.output, "  closed cleanup wisp(s) %s\n", strings.Join(closed, ", "))
+		}
+	}
 
 	// The bead landed: clear its respawn counter. The counter increments on
 	// every spawn and was reset only by hand (`gt sling respawn-reset`), so

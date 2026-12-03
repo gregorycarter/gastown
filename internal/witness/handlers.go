@@ -552,6 +552,14 @@ func HandleSwarmStart(bd *BdCli, workDir string, msg *mail.Message) *HandlerResu
 
 // createCleanupWisp creates a wisp to track polecat cleanup.
 func createCleanupWisp(bd *BdCli, workDir, polecatName, issueID, branch string) (string, error) {
+	// kasb-6hnw9: one wisp per polecat branch. Every completion used to create a
+	// new one (62 open for one polecat), and nothing closed them. Reuse an open
+	// wisp for the exact branch; a failed lookup falls through to create.
+	if branch != "" {
+		if ids, err := openCleanupWispsForBranch(bd, workDir, branch, polecatName); err == nil && len(ids) > 0 {
+			return ids[0], nil
+		}
+	}
 	title := fmt.Sprintf("cleanup:%s", polecatName)
 	description := fmt.Sprintf("Verify and cleanup polecat %s", polecatName)
 	if issueID != "" {
