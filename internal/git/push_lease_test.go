@@ -206,3 +206,75 @@ func TestRecordLastPushedRoundTrip(t *testing.T) {
 		t.Fatalf("LastPushed=%q want %q", got, tip)
 	}
 }
+
+// installRejectingHook makes origin refuse every push to the polecat branch.
+func (r *leaseRig) installRejectingHook() {
+	hook := filepath.Join(r.origin, "hooks", "pre-receive")
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\necho 'policy: pushes paused' >&2\nexit 1\n"), 0o755); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func TestIsNonFastForwardClassifiesRealPushFailures(t *testing.T) {
+	r := newLeaseRig(t)
+	g := NewGit(r.clone)
+	r.advanceMain()
+	r.rebaseOntoMain()
+	nonFF := g.Push("origin", r.branch+":"+r.branch, false)
+	if !IsNonFastForward(nonFF) {
+		t.Fatalf("a rebased branch's refusal must be non-fast-forward: %v", nonFF)
+	}
+	r.installRejectingHook()
+	leaseGit(t, r.clone, "commit", "-q", "--allow-empty", "-m", "more")
+	hookErr := g.Push("origin", r.branch+":refs/heads/polecat/nux/other", false)
+	if hookErr == nil || IsNonFastForward(hookErr) {
+		t.Fatalf("a hook rejection is not non-fast-forward: %v", hookErr)
+	}
+	leaseGit(t, r.clone, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "missing.git"))
+	netErr := g.Push("origin", r.branch+":"+r.branch, false)
+	if netErr == nil || IsNonFastForward(netErr) {
+		t.Fatalf("an unreachable remote is not non-fast-forward: %v", netErr)
+	}
+}
+
+func TestPushOwnBranchWithLease_NothingToLeaseAgainstIsAPlainErrorNotDiverged(t *testing.T) {
+	r := newLeaseRig(t)
+	g := NewGit(r.clone)
+	leaseGit(t, r.clone, "checkout", "-q", "-b", "polecat/nux/gt-2")
+	leaseCommit(t, r.clone, "new.txt", "new\n", "new work, never pushed")
+	err := g.PushOwnBranchWithLease("origin", "polecat/nux/gt-2", "nux", "main")
+	if err == nil || IsDiverged(err) {
+		t.Fatalf("no record and no tracking ref must be a plain error (the branch may not be on origin): %v", err)
+	}
+}
+
+func TestPushOwnBranchWithLease_NoRecordAndAMergeCommitOnOriginIsDiverged(t *testing.T) {
+	r := newLeaseRig(t)
+	g := NewGit(r.clone)
+	// Origin's branch gains a merge commit whose content cherry cannot see.
+	other := filepath.Join(t.TempDir(), "other")
+	leaseGit(t, filepath.Dir(other), "clone", "-q", "-b", r.branch, r.origin, other)
+	leaseGit(t, other, "checkout", "-q", "-b", "side", "HEAD~1")
+	leaseCommit(t, other, "side.txt", "side\n", "side")
+	leaseGit(t, other, "checkout", "-q", r.branch)
+	leaseGit(t, other, "merge", "-q", "--no-ff", "--no-commit", "side")
+	if err := os.WriteFile(filepath.Join(other, "evil.txt"), []byte("only in the merge\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	leaseGit(t, other, "add", "evil.txt")
+	leaseGit(t, other, "commit", "-q", "-m", "merge with its own content")
+	merged := leaseGit(t, other, "rev-parse", "HEAD")
+	leaseGit(t, other, "push", "-q", "origin", r.branch)
+	// The polecat fetches, picks up the side commit by patch, and rebases onto main.
+	leaseGit(t, r.clone, "fetch", "-q", "origin")
+	leaseGit(t, r.clone, "cherry-pick", leaseGit(t, other, "rev-parse", "side"))
+	r.advanceMain()
+	r.rebaseOntoMain()
+	err := g.PushOwnBranchWithLease("origin", r.branch, "nux", "main")
+	if !IsDiverged(err) {
+		t.Fatalf("a merge commit on origin must make the unrecorded fallback refuse: %v", err)
+	}
+	if got := r.originTip(); got != merged {
+		t.Fatalf("origin's merge was overwritten: %s", got)
+	}
+}

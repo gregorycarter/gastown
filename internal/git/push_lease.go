@@ -22,19 +22,30 @@ const lastPushedRefPrefix = "refs/gt/last-pushed/"
 // as "not on origin".
 type DivergedError struct {
 	Branch    string
-	RemoteSHA string
+	LeasedSHA string // the origin tip gt expected (recorded or remote-tracking)
 	Reason    string
 }
 
 func (e *DivergedError) Error() string {
-	sha := e.RemoteSHA
+	sha := e.LeasedSHA
 	if len(sha) > 12 {
 		sha = sha[:12]
 	}
-	if sha == "" {
-		sha = "unknown"
+	return fmt.Sprintf("branch %s diverged from origin (expected origin at %s): %s; local work is intact", e.Branch, sha, e.Reason)
+}
+
+// IsNonFastForward reports whether a plain push was refused only because the
+// remote branch is not an ancestor of the pushed commit, the one case a lease
+// retry is for. Network, auth, hook and timeout failures are not.
+func IsNonFastForward(err error) bool {
+	if err == nil {
+		return false
 	}
-	return fmt.Sprintf("branch %s diverged from origin (origin at %s): %s; local work is intact", e.Branch, sha, e.Reason)
+	msg := err.Error()
+	if strings.Contains(msg, "remote rejected") || strings.Contains(msg, "hook declined") {
+		return false
+	}
+	return strings.Contains(msg, "non-fast-forward") || strings.Contains(msg, "(fetch first)")
 }
 
 // IsDiverged reports whether err is (or wraps) a DivergedError.
@@ -99,14 +110,16 @@ func (g *Git) PushOwnBranchWithLease(remote, branch, polecat, defaultBranch stri
 
 	expected := g.LastPushed(branch)
 	if expected == "" {
+		// Nothing proves what is on origin: a plain error, never "diverged", so a
+		// branch that may not be on origin keeps its PUSH_FAILED alarm.
 		tracking, err := g.run("rev-parse", "--verify", "--quiet", "refs/remotes/"+remote+"/"+branch+"^{commit}")
 		tracking = strings.TrimSpace(tracking)
 		if err != nil || tracking == "" {
-			return &DivergedError{Branch: branch, Reason: "no last-pushed sha recorded for this branch to lease against"}
+			return fmt.Errorf("no lease push for %s: no last-pushed tip recorded and no refs/remotes/%s/%s", branch, remote, branch)
 		}
 		out, err := g.Cherry("HEAD", tracking)
 		if err != nil {
-			return &DivergedError{Branch: branch, RemoteSHA: tracking, Reason: fmt.Sprintf("cannot compare with origin: %v", err)}
+			return fmt.Errorf("no lease push for %s: cannot compare with refs/remotes/%s/%s: %w", branch, remote, branch, err)
 		}
 		missing := 0
 		for _, line := range strings.Split(out, "\n") {
@@ -115,8 +128,18 @@ func (g *Git) PushOwnBranchWithLease(remote, branch, polecat, defaultBranch stri
 			}
 		}
 		if missing > 0 {
-			return &DivergedError{Branch: branch, RemoteSHA: tracking,
+			return &DivergedError{Branch: branch, LeasedSHA: tracking,
 				Reason: fmt.Sprintf("origin has %d commit(s) with no equivalent in the local branch", missing)}
+		}
+		// git cherry ignores merge commits, and a merge can carry content of its
+		// own (an evil or amended merge), so the patch check cannot vouch for one.
+		merges, err := g.run("rev-list", "--merges", "HEAD.."+tracking)
+		if err != nil {
+			return fmt.Errorf("no lease push for %s: cannot list merges on origin's branch: %w", branch, err)
+		}
+		if strings.TrimSpace(merges) != "" {
+			return &DivergedError{Branch: branch, LeasedSHA: tracking,
+				Reason: "origin's branch holds merge commits the patch check cannot account for"}
 		}
 		expected = tracking
 	}
@@ -125,7 +148,7 @@ func (g *Git) PushOwnBranchWithLease(remote, branch, polecat, defaultBranch stri
 	if _, err := g.runWithTimeout(pushTimeout, "push", lease, remote, refspec); err != nil {
 		msg := err.Error()
 		if strings.Contains(msg, "stale info") { // git's wording for a refused lease; a hook rejection is not "diverged"
-			return &DivergedError{Branch: branch, RemoteSHA: expected,
+			return &DivergedError{Branch: branch, LeasedSHA: expected,
 				Reason: "origin's branch moved since gt last pushed it (lease refused)"}
 		}
 		return err

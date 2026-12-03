@@ -1557,16 +1557,7 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 		// --force-with-lease against the tip gt last pushed, only for this
 		// polecat's polecat/<name>/... branch. Anything else, including a refused
 		// lease, is "diverged" (local work intact), not "not on origin".
-		if pushErr != nil && git.IsOwnPolecatBranch(branch, polecatName, defaultBranch) {
-			style.PrintWarning("plain push refused; retrying polecat %s's own branch with --force-with-lease", polecatName)
-			if leaseErr := g.PushOwnBranchWithLease("origin", branch, polecatName, defaultBranch); leaseErr != nil {
-				pushErr = leaseErr
-				pushDiverged = git.IsDiverged(leaseErr)
-			} else {
-				pushErr = nil
-				fmt.Printf("%s Rebased branch pushed with --force-with-lease\n", style.Bold.Render("✓"))
-			}
-		}
+		pushDiverged, pushErr = retryOwnBranchPushWithLease(g, pushErr, branch, polecatName, defaultBranch)
 
 		if pushErr != nil {
 			if reason, landed := sourceLandedByRefinery(g, sourceBD, cwd, issueID, defaultBranch); landed {
@@ -1607,7 +1598,7 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 			goto notifyWitness
 		}
 		fmt.Printf("%s Branch pushed to origin\n", style.Bold.Render("✓"))
-		if git.IsOwnPolecatBranch(branch, polecatName, defaultBranch) && pushedCommitSHA != "" {
+		if !doneSkipVerify && git.IsOwnPolecatBranch(branch, polecatName, defaultBranch) && pushedCommitSHA != "" {
 			// The lease for this polecat's next push of its own branch (hq-aeljas).
 			if err := g.RecordLastPushed(branch, pushedCommitSHA); err != nil {
 				style.PrintWarning("could not record the pushed tip for a later lease: %v", err)
@@ -3155,4 +3146,21 @@ func noteAutoSaveSubmitRefused(sourceBD *beads.Beads, cwd, issueID, branch, comm
 	inProgress := "in_progress"
 	_ = bd.Update(issueID, beads.UpdateOptions{Status: &inProgress})
 	_ = bd.AddComment(issueID, fmt.Sprintf("auto_save_not_submitted: auto-saved at %s on origin/%s; %s. Preflight required before submit (hq-q9yvp).", commit, branch, reason))
+}
+
+// retryOwnBranchPushWithLease (hq-aeljas): after the plain push (and its bare-repo
+// fallback) failed, retry once with --force-with-lease, only when the refusal was
+// non-fast-forward and the branch is this polecat's own polecat/<name>/... branch.
+// It returns whether the standing error means origin's branch diverged with the
+// local work intact, and the push error that stands (nil when the lease push succeeded).
+func retryOwnBranchPushWithLease(g *git.Git, pushErr error, branch, polecatName, defaultBranch string) (bool, error) {
+	if pushErr == nil || !git.IsNonFastForward(pushErr) || !git.IsOwnPolecatBranch(branch, polecatName, defaultBranch) {
+		return false, pushErr
+	}
+	style.PrintWarning("plain push refused as non-fast-forward; retrying polecat %s's own branch with --force-with-lease", polecatName)
+	if leaseErr := g.PushOwnBranchWithLease("origin", branch, polecatName, defaultBranch); leaseErr != nil {
+		return git.IsDiverged(leaseErr), leaseErr
+	}
+	fmt.Printf("%s Rebased branch pushed with --force-with-lease\n", style.Bold.Render("✓"))
+	return false, nil
 }
