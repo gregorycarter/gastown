@@ -187,11 +187,7 @@ default = "gt"
 id = "inbox-check"
 title = "Check refinery mail"
 description = """
-First, clean up wisps from previous cycles (closed wisps + abandoned wisps):
-```bash
-bd mol wisp gc --closed --force
-bd mol wisp gc --age 1h --force
-```
+Do not run `bd mol wisp gc`, a mutating `gt reaper` command, or `gt compact` here (operator ban since 2026-08-26: they deleted real beads and live MR wisps). Stale-wisp cleanup is a dry-run plan applied only by the Reaper Dog after a verified backup; report wisps that look stale to the Deacon instead.
 
 Then check mail for MERGE_READY submissions, escalations, and messages.
 

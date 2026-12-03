@@ -105,10 +105,7 @@ id = "inbox-check"
 title = "Handle callbacks from agents"
 needs = ["heartbeat"]
 description = """
-First, clean up CLOSED wisps from previous cycles:
-```bash
-bd mol wisp gc --closed --force
-```
+Do not run `bd mol wisp gc`, a mutating `gt reaper` command, or `gt compact` here (operator ban since 2026-08-26: they deleted real beads and live MR wisps). Stale-wisp cleanup is a dry-run plan applied only by the Reaper Dog after a verified backup; report wisps that look stale to the Deacon instead.
 
 > **Warning (hq-3pp):** Do not run unscoped age-based wisp GC from inside
 > this patrol. Active patrol step wisps can be older than 1h before they run;
@@ -960,7 +957,6 @@ Skip dispatch - system is healthy.
 **Cleanup types (for reference):**
 - orphan-sessions: Dead tmux sessions
 - orphan-processes: Orphaned Claude processes
-- wisp-gc: Old wisps past retention
 
 **Exit criteria:** Session GC dispatched to dog (if needed)."""
 
@@ -969,7 +965,7 @@ id = "wisp-compact"
 title = "Compact expired wisps"
 needs = ["session-gc"]
 description = """
-Run TTL-based wisp compaction to manage storage growth.
+Preview wisp compaction scope only (never execute it).
 
 **Step 1: Preview compaction scope**
 ```bash
@@ -980,24 +976,16 @@ Parse the JSON output:
 - If promoted + deleted == 0, skip (nothing to compact)
 - If errors present, log and continue
 
-**Step 2: Execute compaction (if needed)**
-```bash
-gt compact --verbose
-```
-
-This runs the compaction algorithm:
-- Closed wisps past TTL → deleted (Dolt AS OF preserves history)
-- Non-closed wisps past TTL → promoted (stuck detection)
-- Wisps with comments/references/keep labels → promoted (proven value)
+**Step 2: Do not execute compaction.**
+Do not run `bd mol wisp gc`, a mutating `gt reaper` command, or `gt compact` here (operator ban since 2026-08-26: they deleted real beads and live MR wisps). Stale-wisp cleanup is a dry-run plan applied only by the Reaper Dog after a verified backup; report wisps that look stale to the Deacon instead. Record the dry-run counts for the patrol digest only.
 
 **Step 3: Log results**
 Note promoted/deleted/skipped counts for the patrol digest.
 
 **Performance:**
-Compaction runs every patrol cycle. The query is fast (single bd list + filter).
-If performance becomes an issue, add a cooldown gate (e.g., run once per hour).
+The preview is a read-only query (single bd list + filter).
 
-**Exit criteria:** Wisps compacted (or nothing to compact)."""
+**Exit criteria:** Compaction preview counts recorded; nothing compacted."""
 
 [[steps]]
 id = "compact-report"
@@ -1006,12 +994,9 @@ needs = ["wisp-compact"]
 description = """
 Generate and send the daily compaction digest.
 
-**Step 1: Send daily digest (idempotent — safe to run every cycle)**
-```bash
-gt compact report
-```
-
-This runs compaction (capturing JSON results), queries active wisps,
+**Step 1: Do not run `gt compact report` — it runs compaction.**
+Do not run `bd mol wisp gc`, a mutating `gt reaper` command, or `gt compact` here (operator ban since 2026-08-26: they deleted real beads and live MR wisps). Stale-wisp cleanup is a dry-run plan applied only by the Reaper Dog after a verified backup; report wisps that look stale to the Deacon instead. Put the dry-run counts from the previous step in the
+patrol digest instead. (The report command runs compaction, queries active wisps,
 builds a per-category breakdown (Heartbeats, Patrols, Errors, Untyped),
 detects anomalies, and sends the digest to deacon/ (cc mayor/).
 
@@ -1020,15 +1005,13 @@ Skips automatically if today's digest was already sent.
 
 **Step 2: Weekly rollup (Mondays only, idempotent)**
 If today is Monday, also send the weekly rollup:
-```bash
-gt compact report --weekly
-```
+(Skipped: `gt compact report --weekly` also runs compaction.)
 
 This aggregates the past 7 days of compaction event beads and sends
 trend data (totals, promotion rate, avg deleted/day) to mayor/.
 Skips automatically if this week's rollup was already sent.
 
-**Exit criteria:** Compaction digest sent (or nothing to report)."""
+**Exit criteria:** Compaction preview counts included in the patrol digest; no compaction or report run."""
 
 [[steps]]
 id = "costs-digest"

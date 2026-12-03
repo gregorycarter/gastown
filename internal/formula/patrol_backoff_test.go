@@ -197,8 +197,10 @@ func TestDeaconPatrolDoesNotRunAgeBasedWispGC(t *testing.T) {
 		t.Fatal("deacon patrol formula: inbox-check step not found or has empty description")
 	}
 
-	if !strings.Contains(inboxDesc, "bd mol wisp gc --closed --force") {
-		t.Fatal("deacon inbox-check must keep closed-wisp cleanup")
+	// Operator ban (2026-08-26, re-affirmed 2026-12-03): no wisp gc of any kind
+	// from a patrol; TestEmbeddedFormulasNeverRunDestructiveCleanup covers all formulas.
+	if strings.Contains(inboxDesc, "bd mol wisp gc --closed --force") {
+		t.Fatal("deacon inbox-check must not run closed-wisp gc either")
 	}
 	if strings.Contains(inboxDesc, "bd mol wisp gc --age") {
 		t.Fatal("deacon inbox-check must not run age-based wisp GC inside the active patrol")

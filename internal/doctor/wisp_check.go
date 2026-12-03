@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 )
 
@@ -126,20 +128,20 @@ func (c *WispGCCheck) countAbandonedWisps(rigPath string) int {
 	return count
 }
 
-// Fix runs bd mol wisp gc in each rig with abandoned wisps.
+// Fix never deletes wisps. Operator ban since 2026-08-26, re-affirmed on
+// 2026-12-03 after an age-based gc deleted 4891 wisps including live merge
+// requests: abandoned wisps are reported, and cleanup is a reviewed dry-run
+// plan applied by the Reaper Dog after a verified backup.
 func (c *WispGCCheck) Fix(ctx *CheckContext) error {
-	var lastErr error
-
-	for rigName := range c.abandonedRigs {
-		rigPath := filepath.Join(ctx.TownRoot, rigName)
-
-		// Run bd mol wisp gc
-		cmd := exec.Command("bd", "mol", "wisp", "gc")
-		cmd.Dir = rigPath
-		if output, err := cmd.CombinedOutput(); err != nil {
-			lastErr = fmt.Errorf("%s: %v (%s)", rigName, err, string(output))
-		}
+	if len(c.abandonedRigs) == 0 {
+		return nil
 	}
-
-	return lastErr
+	rigs := make([]string, 0, len(c.abandonedRigs))
+	for rigName := range c.abandonedRigs {
+		rigs = append(rigs, rigName)
+	}
+	sort.Strings(rigs)
+	return fmt.Errorf("abandoned wisps in %s are not auto-deleted: `bd mol wisp gc` is banned; "+
+		"plan a reviewed cleanup (safe_wisp_cleanup --dry-run) for the Reaper Dog instead",
+		strings.Join(rigs, ", "))
 }

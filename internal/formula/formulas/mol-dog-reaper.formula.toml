@@ -90,77 +90,30 @@ gt reaper scan --db=<name> \\
 
 [[steps]]
 id = "reap"
-title = "Reap stale wisps"
+title = "Report stale wisps (no reap)"
 needs = ["scan"]
 description = """
-Close wisps past max_age whose parent molecule is closed or missing, and close
-step-wisps immediately when their parent molecule is already closed.
+**Report only. Do not reap, purge or close anything.** The operator banned mutating `gt reaper` commands and `bd mol wisp gc` on 2026-08-26 (they deleted 43 real beads) and re-affirmed it on 2026-12-03 (an age-based gc deleted 4891 wisps including live merge requests). Do not substitute SQL, `bd close` or `bd delete`. Report the scan's candidate counts to the Deacon; cleanup is a reviewed dry-run plan applied only after a verified backup.
 
-**1. For each database with `reap_candidates` or `molecule_step_candidates`:**
-```bash
-gt reaper reap --db=<name> \\
-  --max-age={{max_age}} --db-delay={{db_delay}} {{#if dry_run}}--dry-run{{/if}} --json
-```
-
-**2. Inspect results:**
-- Compare reaped and molecule-step counts to scan candidates. A mismatch (scan > reap) is NORMAL
-  and expected — the witness may close wisps for dead polecat sessions between
-  scan and reap. Do NOT escalate scan/reap count mismatches.
-- Only escalate if reap returns an actual error (not a zero count).
-- Check for any anomalies in the response
-
-**3. Alert check:**
-If total open wisps across all databases exceed {{alert_threshold}},
-log a warning and consider escalating.
-
-**Exit criteria:** All stale wisps closed (or dry-run counts reported)."""
+**Exit criteria:** Candidate counts from the scan step reported; nothing changed."""
 
 [[steps]]
 id = "purge"
-title = "Purge old closed wisps and mail"
+title = "Report old closed wisps and mail (no purge)"
 needs = ["reap"]
 description = """
-Delete closed wisps past purge_age and closed mail past mail_delete_age.
+**Report only. Do not reap, purge or close anything.** The operator banned mutating `gt reaper` commands and `bd mol wisp gc` on 2026-08-26 (they deleted 43 real beads) and re-affirmed it on 2026-12-03 (an age-based gc deleted 4891 wisps including live merge requests). Do not substitute SQL, `bd close` or `bd delete`. Report the scan's candidate counts to the Deacon; cleanup is a reviewed dry-run plan applied only after a verified backup.
 
-**1. For each database with purge candidates:**
-```bash
-gt reaper purge --db=<name> \\
-  --purge-age={{purge_age}} --mail-age={{mail_delete_age}} \\
-  --db-delay={{db_delay}} \\
-  {{#if dry_run}}--dry-run{{/if}} --json
-```
-
-**2. Inspect results for anomalies:**
-- Check for `dolt_commit_failed` anomalies — purged data may not be persisted
-- Verify purge counts are reasonable (not suspiciously high or low)
-
-**Safety:** Only deletes wisps that are already closed AND past the purge
-retention window. Active wisps are never touched. Reverse dependency
-references are cleaned up to prevent dangling parent refs.
-
-**Exit criteria:** Old closed wisps and mail purged."""
+**Exit criteria:** Candidate counts from the scan step reported; nothing changed."""
 
 [[steps]]
 id = "auto-close"
-title = "Auto-close stale issues"
+title = "Report stale issues (no auto-close)"
 needs = ["purge"]
 description = """
-Close issues that have been open with no status change past stale_issue_age.
+**Report only. Do not reap, purge or close anything.** The operator banned mutating `gt reaper` commands and `bd mol wisp gc` on 2026-08-26 (they deleted 43 real beads) and re-affirmed it on 2026-12-03 (an age-based gc deleted 4891 wisps including live merge requests). Do not substitute SQL, `bd close` or `bd delete`. Report the scan's candidate counts to the Deacon; cleanup is a reviewed dry-run plan applied only after a verified backup.
 
-**1. For each database with stale candidates:**
-```bash
-gt reaper auto-close --db=<name> \\
-  --stale-age={{stale_issue_age}} \\
-  --db-delay={{db_delay}} \\
-  {{#if dry_run}}--dry-run{{/if}} --json
-```
-
-**2. Inspect results:**
-- Review the count of closed issues
-- Verify exclusions are working (P0/P1, epics, dependency-linked issues
-  should never be auto-closed)
-
-**Exit criteria:** All eligible stale issues auto-closed."""
+**Exit criteria:** Candidate counts from the scan step reported; nothing changed."""
 
 [[steps]]
 id = "convoy-check"
