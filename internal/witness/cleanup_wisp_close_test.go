@@ -32,7 +32,7 @@ func (f *fakeWispDB) cli() *BdCli {
 					if w.closed {
 						continue
 					}
-					if strings.Contains(args[1], "label=polecat:") && !strings.Contains(args[1], "label=polecat:"+w.polecat) {
+					if strings.Contains(args[1], `label="polecat:`) && !strings.Contains(args[1], `label="polecat:`+w.polecat+`"`) {
 						continue
 					}
 					open = append(open, w)
@@ -113,6 +113,7 @@ func TestCreateCleanupWispReusesAnOpenWispForTheSameBranch(t *testing.T) {
 	db := &fakeWispDB{wisps: []*fakeWisp{
 		wisp("hq-wisp-a", "nitro", "kasb-1", "polecat/nitro/kasb-1+aa"),
 		wisp("hq-wisp-z", "guzzle", "kasb-9", "polecat/nitro/kasb-1+aa"), // another polecat's label
+		wisp("hq-wisp-y", "nitro2", "kasb-1", "polecat/nitro/kasb-1+aa"), // a polecat whose name extends nitro
 	}}
 	id, err := createCleanupWisp(db.cli(), t.TempDir(), "nitro", "kasb-1", "polecat/nitro/kasb-1+aa")
 	if err != nil || id != "hq-wisp-a" || db.creates != 0 {

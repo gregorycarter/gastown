@@ -795,7 +795,7 @@ func (m *Manager) PostMergeMR(mr *MergeRequest) (*PostMergeResult, error) {
 	return m.postMergeMR(b, mr)
 }
 
-// closeCleanupWispsForBranch is a seam so tests never reach a real bd.
+// closeCleanupWispsForBranch is a seam so tests can stub the town-database close.
 var closeCleanupWispsForBranch = witness.CloseCleanupWispsForBranch
 
 func (m *Manager) postMergeMR(b *beads.Beads, mr *MergeRequest) (*PostMergeResult, error) {

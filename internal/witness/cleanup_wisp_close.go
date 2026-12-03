@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/steveyegge/gastown/internal/workspace"
@@ -69,7 +70,7 @@ func cleanupWispDirs(workDir string) []string {
 func openCleanupWispsForBranch(bd *BdCli, dir, branch, polecatName string) ([]string, error) {
 	query := "ephemeral=true AND label=cleanup AND status=open"
 	if polecatName != "" {
-		query += " AND label=polecat:" + polecatName
+		query += " AND label=" + strconv.Quote("polecat:"+polecatName)
 	}
 	output, err := bd.Exec(dir, "query", query, "--limit", "0", "--json")
 	if err != nil {
