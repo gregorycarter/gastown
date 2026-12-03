@@ -265,8 +265,35 @@ func (d *Daemon) exportDatabaseToJsonl(db, gitRepo, dataDir string, scrub bool) 
 		total += tn
 	}
 
+	// 3. Open merge-request wisps (hq-2hz6kx). Wisp tables are dolt_ignore'd, so no Dolt
+	// commit or dolt_backup holds them; on 3 Dec 2026 a banned wisp gc deleted two live
+	// MRs with no copy anywhere. These few rows make an open MR restorable by ID
+	// (gt mq restore) from this repository's history.
+	for _, export := range openMRWispExports(db) {
+		tn, err := d.exportTableToJsonl(export.name, export.query, dbDir, dataDir)
+		if err != nil {
+			d.logger.Printf("jsonl_git_backup: %s/%s: export failed (non-fatal): %v", db, export.name, err)
+			continue
+		}
+		total += tn
+	}
+
 	d.logger.Printf("jsonl_git_backup: %s: exported %d records across %d tables", db, total, 1+len(supplementalTables))
 	return total, nil
+}
+
+type openMRWispExport struct{ name, query string }
+
+// openMRWispExports: non-closed merge-request wisps, their labels and dependencies.
+// The MR's label set is the only reliable type marker (gt:merge-request).
+func openMRWispExports(db string) []openMRWispExport {
+	open := fmt.Sprintf("SELECT w.id FROM `%s`.wisps w JOIN `%s`.wisp_labels l ON l.issue_id = w.id "+
+		"WHERE l.label = 'gt:merge-request' AND w.status <> 'closed'", db, db)
+	return []openMRWispExport{
+		{"open-mr-wisps", fmt.Sprintf("SELECT * FROM `%s`.wisps WHERE id IN (%s) ORDER BY id", db, open)},
+		{"open-mr-wisp-labels", fmt.Sprintf("SELECT * FROM `%s`.wisp_labels WHERE issue_id IN (%s) ORDER BY issue_id, label", db, open)},
+		{"open-mr-wisp-dependencies", fmt.Sprintf("SELECT * FROM `%s`.wisp_dependencies WHERE issue_id IN (%s) ORDER BY issue_id, id", db, open)},
+	}
 }
 
 // exportTableToJsonl runs a query and writes the result as JSONL to {dir}/{table}.jsonl.

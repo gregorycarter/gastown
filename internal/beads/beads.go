@@ -523,6 +523,12 @@ type CreateOptions struct {
 	Actor       string // Who is creating this issue (populates created_by)
 	Ephemeral   bool   // Create as ephemeral (wisp) - not synced to git
 	Rig         string // Target rig database (e.g., "gantry"). When set, binds create to the rig's .beads directory.
+	// Honoured by CreateWithID only (gt mq restore, hq-2hz6kx): the restored record
+	// is created in one call, so it is never briefly open, unheld or dependency-free.
+	Status   string   // Initial status (bd create --status)
+	Assignee string   // bd create --assignee
+	Metadata string   // JSON object (bd create --metadata)
+	Deps     []string // 'type:id' entries (bd create --deps)
 }
 
 // UpdateOptions specifies options for updating an issue.
@@ -2077,6 +2083,21 @@ func (b *Beads) CreateWithID(id string, opts CreateOptions) (*Issue, error) {
 	}
 	if opts.Parent != "" {
 		args = append(args, "--parent="+opts.Parent)
+	}
+	if opts.Ephemeral {
+		args = append(args, "--ephemeral")
+	}
+	if opts.Status != "" {
+		args = append(args, "--status="+opts.Status)
+	}
+	if opts.Assignee != "" {
+		args = append(args, "--assignee="+opts.Assignee)
+	}
+	if opts.Metadata != "" {
+		args = append(args, "--metadata="+opts.Metadata)
+	}
+	if len(opts.Deps) > 0 {
+		args = append(args, "--deps="+strings.Join(opts.Deps, ","))
 	}
 	// Default Actor from BD_ACTOR env var if not specified
 	// Uses getActor() to respect isolated mode (tests)
