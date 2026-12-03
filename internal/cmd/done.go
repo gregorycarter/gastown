@@ -1553,10 +1553,12 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 		}
 
 		// hq-aeljas: a polecat that rebased its OWN branch onto a new main cannot
-		// fast-forward it, so the plain push is refused. Retry once with
-		// --force-with-lease against the tip gt last pushed, only for this
-		// polecat's polecat/<name>/... branch. Anything else, including a refused
-		// lease, is "diverged" (local work intact), not "not on origin".
+		// fast-forward it, so the plain push is refused. Only after a
+		// non-fast-forward refusal, and only for this polecat's polecat/<name>/...
+		// branch, retry once with --force-with-lease against the tip gt last
+		// pushed. A refused lease, or origin holding commits the local branch does
+		// not account for, is "diverged" (local work intact). Every other failure
+		// stays a plain push failure.
 		pushDiverged, pushErr = retryOwnBranchPushWithLease(g, pushErr, branch, polecatName, defaultBranch)
 
 		if pushErr != nil {
