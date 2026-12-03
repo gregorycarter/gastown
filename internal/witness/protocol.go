@@ -99,14 +99,15 @@ const (
 
 // PolecatDonePayload contains parsed data from a POLECAT_DONE message.
 type PolecatDonePayload struct {
-	PolecatName string
-	Exit        string // COMPLETED, ESCALATED, DEFERRED, PHASE_COMPLETE
-	IssueID     string
-	MRID        string
-	Branch      string
-	Gate        string // Gate ID when Exit is PHASE_COMPLETE
-	MRFailed    bool   // True when MR bead creation was attempted but failed
-	PushFailed  bool   // True when branch push to origin failed (gas-556)
+	PolecatName  string
+	Exit         string // COMPLETED, ESCALATED, DEFERRED, PHASE_COMPLETE
+	IssueID      string
+	MRID         string
+	Branch       string
+	Gate         string // Gate ID when Exit is PHASE_COMPLETE
+	MRFailed     bool   // True when MR bead creation was attempted but failed
+	PushFailed   bool   // True when branch push to origin failed (gas-556)
+	PushDiverged bool   // With PushFailed: origin's branch diverged; local work intact (hq-aeljas)
 }
 
 // HelpCategory classifies the nature of a help request for routing.

@@ -1049,6 +1049,7 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 	// For COMPLETED, we need an issue ID and branch must not be the default branch
 	var mrID string
 	var pushFailed bool
+	var pushDiverged bool // hq-aeljas: origin's branch diverged; local work intact
 	var mrFailed bool
 	var doneErrors []string
 	var convoyInfo *ConvoyInfo // Populated if issue is tracked by a convoy
@@ -1551,6 +1552,22 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 			}
 		}
 
+		// hq-aeljas: a polecat that rebased its OWN branch onto a new main cannot
+		// fast-forward it, so the plain push is refused. Retry once with
+		// --force-with-lease against the tip gt last pushed, only for this
+		// polecat's polecat/<name>/... branch. Anything else, including a refused
+		// lease, is "diverged" (local work intact), not "not on origin".
+		if pushErr != nil && git.IsOwnPolecatBranch(branch, polecatName, defaultBranch) {
+			style.PrintWarning("plain push refused; retrying polecat %s's own branch with --force-with-lease", polecatName)
+			if leaseErr := g.PushOwnBranchWithLease("origin", branch, polecatName, defaultBranch); leaseErr != nil {
+				pushErr = leaseErr
+				pushDiverged = git.IsDiverged(leaseErr)
+			} else {
+				pushErr = nil
+				fmt.Printf("%s Rebased branch pushed with --force-with-lease\n", style.Bold.Render("✓"))
+			}
+		}
+
 		if pushErr != nil {
 			if reason, landed := sourceLandedByRefinery(g, sourceBD, cwd, issueID, defaultBranch); landed {
 				fmt.Printf("%s Push rejected, but %s was already landed by the Refinery (%s); completing\n",
@@ -1560,6 +1577,9 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 			// All push attempts failed
 			pushFailed = true
 			errMsg := fmt.Sprintf("push failed for branch '%s': %v", branch, pushErr)
+			if pushDiverged {
+				errMsg = fmt.Sprintf("push refused for branch '%s': %v", branch, pushErr)
+			}
 			doneErrors = append(doneErrors, errMsg)
 			style.PrintWarning("%s\nCommits exist locally but failed to push. Witness will be notified.", errMsg)
 			goto notifyWitness
@@ -1587,6 +1607,12 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 			goto notifyWitness
 		}
 		fmt.Printf("%s Branch pushed to origin\n", style.Bold.Render("✓"))
+		if git.IsOwnPolecatBranch(branch, polecatName, defaultBranch) && pushedCommitSHA != "" {
+			// The lease for this polecat's next push of its own branch (hq-aeljas).
+			if err := g.RecordLastPushed(branch, pushedCommitSHA); err != nil {
+				style.PrintWarning("could not record the pushed tip for a later lease: %v", err)
+			}
+		}
 
 		// hq-q9yvp: a safety-net auto-save is pushed so the work is safe, but in a
 		// rig that proves heads with preflight receipts it never becomes an MR
@@ -2182,6 +2208,7 @@ notifyWitness:
 			HookBead:       issueID,
 			MRFailed:       mrFailed,
 			PushFailed:     pushFailed,
+			PushDiverged:   pushDiverged,
 			CompletionTime: time.Now().UTC().Format(time.RFC3339),
 		}
 		if err := completionBd.UpdateAgentCompletion(agentBeadID, meta); err != nil {

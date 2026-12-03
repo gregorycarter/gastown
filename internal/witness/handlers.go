@@ -231,13 +231,14 @@ func HandlePolecatDoneFromBead(bd *BdCli, workDir, rigName, polecatName string, 
 
 	// Map agent bead fields to the existing PolecatDonePayload for reuse
 	payload := &PolecatDonePayload{
-		PolecatName: polecatName,
-		Exit:        fields.ExitType,
-		IssueID:     sourceIssue,
-		MRID:        fields.MRID,
-		Branch:      fields.Branch,
-		MRFailed:    fields.MRFailed,
-		PushFailed:  fields.PushFailed,
+		PolecatName:  polecatName,
+		Exit:         fields.ExitType,
+		IssueID:      sourceIssue,
+		MRID:         fields.MRID,
+		Branch:       fields.Branch,
+		MRFailed:     fields.MRFailed,
+		PushFailed:   fields.PushFailed,
+		PushDiverged: fields.PushDiverged,
 	}
 
 	if payload.Exit == "PHASE_COMPLETE" {
@@ -249,12 +250,10 @@ func HandlePolecatDoneFromBead(bd *BdCli, workDir, rigName, polecatName string, 
 	// Push failed: branch never reached origin (gas-556). Report recovery needed.
 	if payload.PushFailed {
 		result.Handled = true
-		result.Action = fmt.Sprintf("push-failed-recovery-needed for %s (branch=%s issue=%s) — branch not on origin, worktree may be at risk",
-			polecatName, payload.Branch, payload.IssueID)
+		action, mayorMsg := pushFailureMessages(polecatName, payload)
+		result.Action = fmt.Sprintf("%s for %s", action, polecatName)
 		townRoot, _ := workspace.Find(workDir)
 		if townRoot != "" {
-			mayorMsg := fmt.Sprintf("PUSH_FAILED: polecat=%s branch=%s issue=%s — branch not on origin, possible work loss",
-				polecatName, payload.Branch, payload.IssueID)
 			mayorSession := session.MayorSessionName()
 			t := tmux.NewTmux()
 			if running, err := t.HasSession(mayorSession); err == nil && running {
@@ -2440,6 +2439,7 @@ type CompletionDiscovery struct {
 	Branch         string
 	MRFailed       bool
 	PushFailed     bool // True when branch push to origin failed (gas-556)
+	PushDiverged   bool // With PushFailed: origin's branch diverged, not missing (hq-aeljas)
 	CompletionTime string
 	Action         string // What was done: "merge-ready-sent", "acknowledged-idle", "phase-complete"
 	WispCreated    string // ID of cleanup wisp if created
@@ -2515,18 +2515,20 @@ func DiscoverCompletions(bd *BdCli, workDir, rigName string, router *mail.Router
 			Branch:         fields.Branch,
 			MRFailed:       fields.MRFailed,
 			PushFailed:     fields.PushFailed,
+			PushDiverged:   fields.PushDiverged,
 			CompletionTime: fields.CompletionTime,
 		}
 
 		// Build a payload compatible with the existing routing logic
 		payload := &PolecatDonePayload{
-			PolecatName: polecatName,
-			Exit:        fields.ExitType,
-			IssueID:     sourceIssue,
-			MRID:        fields.MRID,
-			Branch:      fields.Branch,
-			MRFailed:    fields.MRFailed,
-			PushFailed:  fields.PushFailed,
+			PolecatName:  polecatName,
+			Exit:         fields.ExitType,
+			IssueID:      sourceIssue,
+			MRID:         fields.MRID,
+			Branch:       fields.Branch,
+			MRFailed:     fields.MRFailed,
+			PushFailed:   fields.PushFailed,
+			PushDiverged: fields.PushDiverged,
 		}
 
 		// Route based on exit type and MR presence
@@ -2560,13 +2562,11 @@ func processDiscoveredCompletion(bd *BdCli, workDir, rigName string, payload *Po
 	// The polecat's worktree may be in /tmp and lost on reboot. Escalate so the
 	// witness agent can investigate and trigger recovery (gas-556).
 	if payload.PushFailed {
-		discovery.Action = fmt.Sprintf("push-failed-recovery-needed (branch=%s issue=%s) — branch not on origin, worktree may be at risk",
-			payload.Branch, payload.IssueID)
+		action, mayorMsg := pushFailureMessages(payload.PolecatName, payload)
+		discovery.Action = action
 		// Notify mayor so a new polecat can be dispatched if work is lost.
 		townRoot, _ := workspace.Find(workDir)
 		if townRoot != "" {
-			mayorMsg := fmt.Sprintf("PUSH_FAILED: polecat=%s branch=%s issue=%s — branch not on origin, possible work loss",
-				payload.PolecatName, payload.Branch, payload.IssueID)
 			mayorSession := session.MayorSessionName()
 			t := tmux.NewTmux()
 			if running, err := t.HasSession(mayorSession); err == nil && running {
@@ -3703,4 +3703,20 @@ func isBdNotFoundError(err error) bool {
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "not found") || strings.Contains(msg, "no such")
+}
+
+// pushFailureMessages returns the witness action and the Mayor nudge for a failed
+// gt done push. A diverged branch (hq-aeljas) is on origin with different commits
+// and the local work is intact: it is reported as such, not as possible work loss.
+func pushFailureMessages(polecat string, payload *PolecatDonePayload) (action, mayorMsg string) {
+	if payload.PushDiverged {
+		return fmt.Sprintf("push-diverged (branch=%s issue=%s) — origin's branch has commits the local branch does not account for; local work intact",
+				payload.Branch, payload.IssueID),
+			fmt.Sprintf("PUSH_DIVERGED: polecat=%s branch=%s issue=%s — origin's branch moved or holds commits not in the local branch; no work lost (local commits intact). Reconcile the branch, then gt done again",
+				polecat, payload.Branch, payload.IssueID)
+	}
+	return fmt.Sprintf("push-failed-recovery-needed (branch=%s issue=%s) — branch not on origin, worktree may be at risk",
+			payload.Branch, payload.IssueID),
+		fmt.Sprintf("PUSH_FAILED: polecat=%s branch=%s issue=%s — branch not on origin, possible work loss",
+			polecat, payload.Branch, payload.IssueID)
 }

@@ -58,6 +58,7 @@ type AgentFields struct {
 	LastSourceIssue string // Last source/work bead ID, preserved after hook_bead is cleared
 	MRFailed        bool   // True when MR creation was attempted but failed
 	PushFailed      bool   // True when branch push to origin failed (gas-556)
+	PushDiverged    bool   // With PushFailed: origin's branch diverged; local work intact (hq-aeljas)
 	CompletionTime  string // RFC3339 timestamp of when gt done was called
 }
 
@@ -136,6 +137,9 @@ func FormatAgentDescription(title string, fields *AgentFields) string {
 	if fields.PushFailed {
 		lines = append(lines, "push_failed: true")
 	}
+	if fields.PushDiverged {
+		lines = append(lines, "push_diverged: true")
+	}
 	if fields.CompletionTime != "" {
 		lines = append(lines, fmt.Sprintf("completion_time: %s", fields.CompletionTime))
 	}
@@ -194,6 +198,8 @@ func ParseAgentFields(description string) *AgentFields {
 			fields.MRFailed = value == "true"
 		case "push_failed":
 			fields.PushFailed = value == "true"
+		case "push_diverged":
+			fields.PushDiverged = value == "true"
 		case "completion_time":
 			fields.CompletionTime = value
 		}
@@ -425,6 +431,7 @@ func (b *Beads) ResetAgentBeadForReuse(id, reason string) error {
 	fields.LastSourceIssue = ""
 	fields.MRFailed = false
 	fields.PushFailed = false
+	fields.PushDiverged = false
 	fields.CompletionTime = ""
 
 	// Update description with cleared fields
@@ -473,6 +480,7 @@ type AgentFieldUpdates struct {
 	LastSourceIssue *string
 	MRFailed        *bool
 	PushFailed      *bool // True when branch push to origin failed (gas-556)
+	PushDiverged    *bool // origin's branch diverged; local work intact (hq-aeljas)
 	CompletionTime  *string
 }
 
@@ -545,6 +553,9 @@ func (b *Beads) UpdateAgentDescriptionFields(id string, updates AgentFieldUpdate
 	}
 	if updates.PushFailed != nil {
 		fields.PushFailed = *updates.PushFailed
+	}
+	if updates.PushDiverged != nil {
+		fields.PushDiverged = *updates.PushDiverged
 	}
 	if updates.CompletionTime != nil {
 		fields.CompletionTime = *updates.CompletionTime
@@ -752,6 +763,7 @@ func (b *Beads) clearAgentTerminalFieldIfMatches(id string, expected AgentFields
 		fields.HookBead = ""
 	} else {
 		fields.PushFailed = false
+		fields.PushDiverged = false
 	}
 	description := FormatAgentDescription(issue.Title, fields)
 	if err := b.Update(id, UpdateOptions{Description: &description}); err != nil {
@@ -778,6 +790,7 @@ type CompletionMetadata struct {
 	HookBead       string // The work bead ID
 	MRFailed       bool   // True when MR creation was attempted but failed
 	PushFailed     bool   // True when branch push to origin failed (gas-556)
+	PushDiverged   bool   // With PushFailed: origin's branch diverged, not missing (hq-aeljas)
 	CompletionTime string // RFC3339 timestamp
 }
 
@@ -786,6 +799,7 @@ type CompletionMetadata struct {
 func (b *Beads) UpdateAgentCompletion(id string, meta *CompletionMetadata) error {
 	mrFailed := meta.MRFailed
 	pushFailed := meta.PushFailed
+	pushDiverged := meta.PushFailed && meta.PushDiverged
 	return b.UpdateAgentDescriptionFields(id, AgentFieldUpdates{
 		ExitType:        &meta.ExitType,
 		MRID:            &meta.MRID,
@@ -793,6 +807,7 @@ func (b *Beads) UpdateAgentCompletion(id string, meta *CompletionMetadata) error
 		LastSourceIssue: &meta.HookBead,
 		MRFailed:        &mrFailed,
 		PushFailed:      &pushFailed,
+		PushDiverged:    &pushDiverged,
 		CompletionTime:  &meta.CompletionTime,
 	})
 }
@@ -809,6 +824,7 @@ func (b *Beads) ClearAgentCompletion(id string) error {
 		LastSourceIssue: &empty,
 		MRFailed:        &notFailed,
 		PushFailed:      &notFailed,
+		PushDiverged:    &notFailed,
 		CompletionTime:  &empty,
 	})
 }
