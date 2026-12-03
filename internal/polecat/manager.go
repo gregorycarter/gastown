@@ -1133,10 +1133,12 @@ func (m *Manager) RemoveWithOptions(name string, force, nuclear, selfNuke bool) 
 	}
 	defer func() { _ = fl.Unlock() }()
 
-	return m.removeWithOptionsLocked(name, force, nuclear, selfNuke)
+	return m.removeWithOptionsLocked(name, force, nuclear, selfNuke, false)
 }
 
-func (m *Manager) removeWithOptionsLocked(name string, force, nuclear, selfNuke bool) error {
+// provenBroken: the caller has proven the clone path is structurally broken (not
+// its own git worktree); removal then deletes files without running git in it.
+func (m *Manager) removeWithOptionsLocked(name string, force, nuclear, selfNuke, provenBroken bool) error {
 	if !m.exists(name) {
 		return ErrPolecatNotFound
 	}
@@ -1145,6 +1147,19 @@ func (m *Manager) removeWithOptionsLocked(name string, force, nuclear, selfNuke 
 	clonePath := m.clonePath(name)
 	// Polecat dir is the parent directory (polecats/<name>/)
 	polecatDir := m.polecatDir(name)
+
+	// kasb-5ds2w: a clone path that is not its own git worktree makes every git
+	// call below (status, branch, push) resolve upward to the enclosing (town)
+	// repository. Refuse; such a skeleton is removed by hand after inspection.
+	notOwnWorktree := false
+	if _, statErr := os.Stat(clonePath); statErr == nil {
+		if err := git.EnsureOwnWorktree(clonePath); err != nil {
+			if !provenBroken {
+				return fmt.Errorf("cannot remove polecat %s: %w; use gt polecat nuke (removes a skeleton without git) or inspect and remove the directory by hand", name, err)
+			}
+			notOwnWorktree = true
+		}
+	}
 
 	// Check for uncommitted work unless bypassed
 	if !nuclear {
@@ -1157,7 +1172,7 @@ func (m *Manager) removeWithOptionsLocked(name string, force, nuclear, selfNuke 
 			if err := m.checkCleanupStatus(name, cleanupStatus, force); err != nil {
 				return err
 			}
-		} else {
+		} else if !notOwnWorktree {
 			// Fallback path: Check git directly (for polecats that haven't reported yet)
 			polecatGit := git.NewGit(clonePath)
 			status, err := polecatGit.CheckUncommittedWork()
@@ -1229,13 +1244,26 @@ func (m *Manager) removeWithOptionsLocked(name string, force, nuclear, selfNuke 
 		}
 	}
 
+	// kasb-5ds2w: stop this worktree's own async preflight first and wait for its
+	// runner to exit, or it writes its receipt into the deleted path and recreates
+	// a .git-less skeleton.
+	stopped, stopErr := asyncpreflight.StopForWorktree(m.rig.Path, clonePath, removePreflightStopWait)
+	for _, s := range stopped {
+		style.PrintWarning("stopped async preflight %s before removing %s", s, name)
+	}
+	if stopErr != nil {
+		return fmt.Errorf("cannot remove polecat %s: %w", name, stopErr)
+	}
+
 	// Best-effort: Push the polecat's branch to remote before removing the worktree.
 	// This preserves committed work that hasn't been pushed yet — without this,
 	// nuking a stalled polecat (e.g., after disk space recovery) permanently loses
 	// any commits on the branch. The push is non-blocking: failures are warnings,
 	// not errors, so nuke still proceeds. See: disk-space-resilience.
 	polecatGit := git.NewGit(clonePath)
-	if branch, brErr := polecatGit.CurrentBranch(); brErr == nil && branch != "" {
+	if notOwnWorktree {
+		// No git in a broken clone path: its branch and push would be the town repo's.
+	} else if branch, brErr := polecatGit.CurrentBranch(); brErr == nil && branch != "" {
 		pushed, unpushedCount, checkErr := polecatGit.BranchPushedToRemote(branch, "origin")
 		if checkErr == nil && !pushed && unpushedCount > 0 {
 			if pushErr := polecatGit.Push("origin", branch, false); pushErr != nil {
@@ -1364,6 +1392,26 @@ func activeMRRemovalBlockerWithTown(reader, townReader IssueReader, fields *bead
 
 // ReclaimBrokenIdlePolecat removes a structurally broken idle sandbox before any
 // new hook is attached. It deliberately uses the normal non-force removal path.
+// RemoveSkeleton removes a polecat whose clone path exists but is not its own git
+// worktree, without running any git in it (kasb-5ds2w). Nuke calls it after its
+// MR safety check, killing the session and stopping the async preflight; it
+// refuses if the path turns out to be a real worktree.
+func (m *Manager) RemoveSkeleton(name string) (retErr error) {
+	defer func() { telemetry.RecordPolecatRemove(context.Background(), name, retErr) }()
+	fl, err := m.lockPolecat(name)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = fl.Unlock() }()
+	if git.EnsureOwnWorktree(m.clonePath(name)) == nil {
+		return fmt.Errorf("polecat %s has a real worktree; use the normal removal", name)
+	}
+	return m.removeWithOptionsLocked(name, true, true, false, true)
+}
+
+// removePreflightStopWait bounds the wait for a stopped async preflight's runner.
+var removePreflightStopWait = 45 * time.Second
+
 func (m *Manager) ReclaimBrokenIdlePolecat(name string) (retErr error) {
 	defer func() { telemetry.RecordPolecatRemove(context.Background(), name, retErr) }()
 
@@ -1420,7 +1468,9 @@ func (m *Manager) ReclaimBrokenIdlePolecat(name string) (retErr error) {
 		return fmt.Errorf("not safe to reclaim: %s", blocker)
 	}
 
-	return m.removeWithOptionsLocked(name, false, false, false)
+	// The worktree is proven structurally broken above, so removal must not run git
+	// in it: a .git-less clone path resolves upward to the town repo (kasb-5ds2w).
+	return m.removeWithOptionsLocked(name, false, false, false, true)
 }
 
 // verifyRemovalComplete checks that polecat directories were actually removed.
@@ -2879,12 +2929,15 @@ func (m *Manager) loadFromBeads(name string) (*Polecat, error) {
 	// and old (polecats/<name>/) structures
 	clonePath := m.clonePath(name)
 
-	// Get actual branch from worktree (branches are now timestamped)
-	polecatGit := git.NewGit(clonePath)
-	branchName, err := polecatGit.CurrentBranch()
-	if err != nil {
-		// Fall back to old format if we can't read the branch
-		branchName = fmt.Sprintf("polecat/%s", name)
+	// Get actual branch from worktree (branches are now timestamped). Only from the
+	// polecat's OWN worktree: in a .git-less clone path git resolves upward and would
+	// name the town repo's branch (master), which nuke then pushes and deletes
+	// (kasb-5ds2w).
+	branchName := fmt.Sprintf("polecat/%s", name)
+	if git.EnsureOwnWorktree(clonePath) == nil {
+		if current, err := git.NewGit(clonePath).CurrentBranch(); err == nil {
+			branchName = current
+		}
 	}
 
 	assignee := m.assigneeID(name)

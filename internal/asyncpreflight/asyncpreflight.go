@@ -572,3 +572,76 @@ func firstNonEmpty(values ...string) string {
 	}
 	return ""
 }
+
+// StopForWorktree stops every async preflight whose marker names a worktree at
+// or below root, and waits up to wait for their runners to exit (kasb-5ds2w: a
+// preflight that outlives its worktree writes its receipt into the deleted path
+// and recreates a .git-less skeleton):
+//   - a starting run is saved as error ("stopped before start"); the runner
+//     refuses any marker that is no longer starting;
+//   - a running run whose runner (PID plus kernel start time) is present, even
+//     with a stale heartbeat, gets the stop request and SIGTERM;
+//   - markers are re-read on every pass, so a runner that claimed a marker just
+//     before it was marked stopped is still signalled; after converting a
+//     starting run the loop keeps watching for stopStartingGrace.
+//
+// It returns what it stopped, and an error if a runner is still alive at the
+// deadline, so the caller refuses to remove the worktree.
+func StopForWorktree(rigPath, root string, wait time.Duration) ([]string, error) {
+	start := time.Now()
+	deadline := start.Add(wait)
+	minUntil := start
+	var stopped []string
+	signalled := map[int]bool{}
+	for {
+		files, _ := filepath.Glob(filepath.Join(Dir(rigPath), "*.json"))
+		alive := 0
+		for _, p := range files {
+			if strings.HasSuffix(p, ".receipt.json") {
+				continue
+			}
+			m, err := Load(p)
+			if err != nil || !pathWithin(root, m.Worktree) {
+				continue
+			}
+			switch m.Status {
+			case StatusStarting:
+				m.Status = StatusError
+				m.Reason = "stopped before start: polecat worktree being removed"
+				if Save(p, m) == nil {
+					stopped = append(stopped, fmt.Sprintf("%s@%s (not started)", m.Source, short(m.Head)))
+					if t := time.Now().Add(stopStartingGrace); t.After(minUntil) {
+						minUntil = t
+					}
+				}
+			case StatusRunning:
+				if !runnerPresent(m) {
+					continue
+				}
+				alive++
+				if !signalled[m.PID] {
+					_ = os.WriteFile(StopRequestPath(p), []byte(time.Now().UTC().Format(time.RFC3339Nano)+"\n"), 0o644)
+					if killProcess(m.PID, syscall.SIGTERM) == nil {
+						signalled[m.PID] = true
+						stopped = append(stopped, fmt.Sprintf("%s@%s (pid %d)", m.Source, short(m.Head), m.PID))
+					}
+				}
+			}
+		}
+		now := time.Now()
+		if alive == 0 && !now.Before(minUntil) {
+			return stopped, nil
+		}
+		if !now.Before(deadline) {
+			if alive == 0 {
+				return stopped, nil
+			}
+			return stopped, fmt.Errorf("%d async preflight runner(s) for %s still alive after %s", alive, root, wait)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+// stopStartingGrace: how long StopForWorktree keeps watching after it marks a
+// starting run stopped, for a runner that loaded the marker just before.
+var stopStartingGrace = 3 * time.Second

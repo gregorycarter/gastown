@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/steveyegge/gastown/internal/asyncpreflight"
 	"github.com/steveyegge/gastown/internal/beads"
 	"github.com/steveyegge/gastown/internal/git"
 	"github.com/steveyegge/gastown/internal/polecat"
@@ -399,6 +400,7 @@ type PolecatListItem struct {
 	MQStatus             string        `json:"mq_status,omitempty"`
 	CountsTowardCapacity bool          `json:"counts_toward_capacity"`
 	ReuseStatus          string        `json:"reuse_status,omitempty"`
+	NotGitWorktree       bool          `json:"not_git_worktree,omitempty"` // kasb-5ds2w: clone dir exists without its own .git
 	Blockers             []string      `json:"blockers,omitempty"`
 	SessionRunning       bool          `json:"session_running"`
 	Zombie               bool          `json:"zombie,omitempty"`
@@ -545,6 +547,7 @@ func runPolecatList(cmd *cobra.Command, args []string) error {
 				Blockers:             disposition.Blockers,
 				SessionRunning:       item.SessionRunning,
 				SessionName:          item.SessionName,
+				NotGitWorktree:       polecatCloneLacksGit(r.Path, r.Name, name),
 			})
 			knownNames[name] = true
 		}
@@ -613,6 +616,9 @@ func runPolecatList(cmd *cobra.Command, args []string) error {
 		fmt.Printf("  %s %s/%s  %s\n", sessionStatus, p.Rig, p.Name, stateStr)
 		if p.Issue != "" {
 			fmt.Printf("    %s\n", style.Dim.Render(p.Issue))
+		}
+		if p.NotGitWorktree {
+			fmt.Printf("    %s\n", style.Warning.Render("not a git worktree: git would resolve upward to the enclosing repo; never nuke as is (kasb-5ds2w)"))
 		}
 		if p.ReuseStatus != "" {
 			details := "reuse: " + p.ReuseStatus
@@ -971,6 +977,10 @@ func getGitStateWithTargets(worktreePath string, targets []string) (*GitState, e
 		UncommittedFiles: []string{},
 	}
 
+	// kasb-5ds2w: never report another repository's state as this worktree's.
+	if err := git.EnsureOwnWorktree(worktreePath); err != nil {
+		return nil, err
+	}
 	worktreeGit := git.NewGit(worktreePath)
 	workStatus, err := worktreeGit.CheckUncommittedWork()
 	if err != nil {
@@ -2158,6 +2168,26 @@ func nukePolecatFullWithOptions(polecatName, rigName string, mgr *polecat.Manage
 		fmt.Printf("  %s killed session\n", style.Success.Render("✓"))
 	}
 
+	// Step 1.5 (kasb-5ds2w): stop the polecat's own async preflight and wait for its
+	// runner to exit; a preflight that outlives the worktree recreates the path.
+	clonePath := mgr.ClonePath(polecatName)
+	stopped, stopErr := asyncpreflight.StopForWorktree(r.Path, clonePath, nukePreflightStopWait)
+	for _, s := range stopped {
+		fmt.Printf("  %s stopped async preflight %s\n", style.Success.Render("✓"), s)
+	}
+	if stopErr != nil {
+		return fmt.Errorf("refusing to nuke %s/%s: %w", rigName, polecatName, stopErr)
+	}
+	// A clone path that exists but is not its own worktree is a skeleton: git there
+	// resolves upward to the town repo, so it is removed without any git.
+	skeleton := false
+	if _, statErr := os.Stat(clonePath); statErr == nil {
+		if err := git.EnsureOwnWorktree(clonePath); err != nil {
+			skeleton = true
+			fmt.Printf("  %s %v; removing without git\n", style.Warning.Render("⚠"), err)
+		}
+	}
+
 	// Step 2: Get polecat info before deletion (for branch name + hooked work bead)
 	polecatInfo, getErr := mgr.Get(polecatName)
 	var branchToDelete string
@@ -2176,13 +2206,15 @@ func nukePolecatFullWithOptions(polecatName, rigName string, mgr *polecat.Manage
 	// Step 2.75: Best-effort push before nuke (gt-4vr guardrail).
 	// Try to preserve any unpushed commits on the branch. Push failures are
 	// non-fatal because this cleanup path already passed its safety gates.
-	if branchToDelete != "" {
+	if branchToDelete != "" && !skeleton {
 		var pushGit *git.Git
 		// Try worktree first (may still exist), then bare repo fallback.
 		// Use ClonePath from the polecat record — the worktree lives at
 		// <rig>/polecats/<name>/<rigName>/, not <rig>/polecats/<name>/.
 		if polecatInfo != nil && polecatInfo.ClonePath != "" {
-			if _, statErr := os.Stat(polecatInfo.ClonePath); statErr == nil {
+			// Re-checked here, right before use: never push from a path that is not
+			// the polecat's own worktree (kasb-5ds2w).
+			if git.EnsureOwnWorktree(polecatInfo.ClonePath) == nil {
 				pushGit = git.NewGit(polecatInfo.ClonePath)
 			}
 		}
@@ -2203,7 +2235,11 @@ func nukePolecatFullWithOptions(polecatName, rigName string, mgr *polecat.Manage
 	}
 
 	// Step 3: Delete worktree (nuclear=true to bypass safety checks for stale polecats)
-	if err := mgr.RemoveWithOptions(polecatName, opts.Force, true, false); err != nil {
+	removeFn := func() error { return mgr.RemoveWithOptions(polecatName, opts.Force, true, false) }
+	if skeleton {
+		removeFn = func() error { return mgr.RemoveSkeleton(polecatName) }
+	}
+	if err := removeFn(); err != nil {
 		if errors.Is(err, polecat.ErrPolecatNotFound) {
 			fmt.Printf("  %s worktree already gone\n", style.Dim.Render("○"))
 			resetPolecatAgentBeadForReuse(r, rigName, polecatName)
@@ -2711,3 +2747,19 @@ func existingNamesList(polecats []*polecat.Polecat) []string {
 	}
 	return names
 }
+
+// polecatCloneLacksGit reports a polecat clone directory that exists without its
+// own .git (file or directory). Such a directory is not a worktree: git run there
+// resolves upward to the enclosing repository (kasb-5ds2w). A stat, not a git call.
+func polecatCloneLacksGit(rigPath, rigName, polecatName string) bool {
+	clone := filepath.Join(rigPath, "polecats", polecatName, rigName)
+	if info, err := os.Stat(clone); err != nil || !info.IsDir() {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(clone, ".git"))
+	return os.IsNotExist(err)
+}
+
+// nukePreflightStopWait bounds the wait for a stopped async preflight's runner to
+// exit (it SIGKILLs the preflight group 30 s after SIGTERM).
+var nukePreflightStopWait = 45 * time.Second

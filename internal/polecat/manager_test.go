@@ -2914,3 +2914,58 @@ func TestReuseIdlePolecat_NoSessionNoop(t *testing.T) {
 		t.Fatal("expected error from worktree operations")
 	}
 }
+
+// kasb-5ds2w: a clone path that is not its own git worktree (git resolves upward
+// to the enclosing repository) is never removed through git; reclaim is the path.
+func TestRemoveRefusesACloneThatIsNotItsOwnWorktree(t *testing.T) {
+	mgr, _ := setupCanonicalBranchManagerTest(t)
+	p, err := mgr.AddWithOptions("skel", AddOptions{})
+	if err != nil {
+		t.Fatalf("AddWithOptions: %v", err)
+	}
+	if err := os.Remove(filepath.Join(p.ClonePath, ".git")); err != nil {
+		t.Fatalf("break worktree .git: %v", err)
+	}
+	err = mgr.RemoveWithOptions("skel", true, true, false)
+	if err == nil || !strings.Contains(err.Error(), "not a git worktree") {
+		t.Fatalf("remove must refuse a skeleton clone path, got %v", err)
+	}
+	if _, statErr := os.Stat(p.ClonePath); statErr != nil {
+		t.Fatalf("refused removal must leave the directory for inspection: %v", statErr)
+	}
+}
+
+func TestRemoveSkeletonRemovesWithoutGitAndRefusesARealWorktree(t *testing.T) {
+	mgr, _ := setupCanonicalBranchManagerTest(t)
+	real, err := mgr.AddWithOptions("real", AddOptions{})
+	if err != nil {
+		t.Fatalf("AddWithOptions: %v", err)
+	}
+	if err := mgr.RemoveSkeleton("real"); err == nil {
+		t.Fatal("a real worktree must not go through skeleton removal")
+	}
+	if _, err := os.Stat(real.ClonePath); err != nil {
+		t.Fatalf("real worktree must survive: %v", err)
+	}
+	skel, err := mgr.AddWithOptions("skel2", AddOptions{})
+	if err != nil {
+		t.Fatalf("AddWithOptions: %v", err)
+	}
+	if err := os.Remove(filepath.Join(skel.ClonePath, ".git")); err != nil {
+		t.Fatalf("break worktree .git: %v", err)
+	}
+	// Get on a skeleton never reports the enclosing repository's branch.
+	got, err := mgr.Get("skel2")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.Branch != "polecat/skel2" {
+		t.Fatalf("skeleton branch must be the fallback name, got %q", got.Branch)
+	}
+	if err := mgr.RemoveSkeleton("skel2"); err != nil {
+		t.Fatalf("RemoveSkeleton: %v", err)
+	}
+	if _, err := os.Stat(mgr.polecatDir("skel2")); !os.IsNotExist(err) {
+		t.Fatalf("skeleton dir still exists, stat err=%v", err)
+	}
+}

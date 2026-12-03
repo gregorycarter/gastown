@@ -1,8 +1,11 @@
 package cmd
 
 import (
-	"github.com/steveyegge/gastown/internal/beads"
+	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/steveyegge/gastown/internal/beads"
 )
 
 func TestReconcileTerminalSourceHook(t *testing.T) {
@@ -48,5 +51,25 @@ func TestReconcileMissingSourceFromExactBranchHook(t *testing.T) {
 				t.Fatalf("source binding = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestPolecatCloneLacksGit(t *testing.T) {
+	rig := t.TempDir()
+	clone := filepath.Join(rig, "polecats", "nuka", "kasb_core")
+	if polecatCloneLacksGit(rig, "kasb_core", "nuka") {
+		t.Fatal("a missing clone dir is not reported")
+	}
+	if err := os.MkdirAll(filepath.Join(clone, ".delivery"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !polecatCloneLacksGit(rig, "kasb_core", "nuka") {
+		t.Fatal("a clone dir without .git must be reported")
+	}
+	if err := os.WriteFile(filepath.Join(clone, ".git"), []byte("gitdir: x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if polecatCloneLacksGit(rig, "kasb_core", "nuka") {
+		t.Fatal("a worktree .git file means a worktree")
 	}
 }
