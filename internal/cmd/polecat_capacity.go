@@ -165,6 +165,33 @@ type activeMRLookup struct {
 	Missing map[string]bool
 }
 
+// confirmedMissingMRs returns the IDs a successful lookup confirmed missing,
+// for the slot classification. Unread or errored IDs are never in it. When
+// every looked-up active_mr of the rig came back missing and there are at
+// least two, that is treated as a lookup or routing problem and nothing is
+// returned (hq-plvxni), so the slots are counted exactly as before.
+func confirmedMissingMRs(lookupIDs []string, lookup activeMRLookup) map[string]bool {
+	if len(lookup.Missing) == 0 {
+		return nil
+	}
+	missing := 0
+	for _, id := range lookupIDs {
+		if lookup.Missing[id] {
+			missing++
+		}
+	}
+	if missing >= 2 && missing == len(lookupIDs) {
+		return nil
+	}
+	out := make(map[string]bool, missing)
+	for _, id := range lookupIDs {
+		if lookup.Missing[id] {
+			out[id] = true
+		}
+	}
+	return out
+}
+
 // countRigActiveMRs adds a rig's polecat MRs to the snapshot by class.
 // Confirmed-missing MRs count nowhere; unread ones count as lander-eligible.
 func (s *polecatCapacitySnapshot) countRigActiveMRs(rigName string, activeMRs []string, lookup activeMRLookup) {
@@ -565,11 +592,15 @@ func buildPolecatCapacitySnapshot(townRoot string, classifyMRs bool) (polecatCap
 		prefix := beads.GetPrefixForRig(townRoot, rigName)
 		var activeMRs, lookupIDs []string
 		seenMR := map[string]bool{}
+		fieldsByName := make(map[string]*beads.AgentFields, len(polecatNames))
 		for _, name := range polecatNames {
 			agentID := beads.PolecatBeadIDWithPrefix(prefix, rigName, name)
-			issue := agents[agentID]
-			fields := parsePolecatAgentFields(issue)
-			if mr := applyAgentFieldsToCapacitySnapshot(&snapshot, rigName, name, fields, activeWork[name], sessions); mr != "" {
+			fields := parsePolecatAgentFields(agents[agentID])
+			fieldsByName[name] = fields
+			if fields == nil {
+				continue
+			}
+			if mr := strings.TrimSpace(fields.ActiveMR); mr != "" {
 				activeMRs = append(activeMRs, mr)
 				if !seenMR[mr] {
 					seenMR[mr] = true
@@ -577,14 +608,20 @@ func buildPolecatCapacitySnapshot(townRoot string, classifyMRs bool) (polecatCap
 				}
 			}
 		}
-		if !classifyMRs {
-			continue
-		}
 		var lookup activeMRLookup
 		// Only look MRs up where the rig's WIP cap is on; elsewhere every MR
-		// counts as before (the status line shows the cap as off).
-		if len(lookupIDs) > 0 && schedulerCfg != nil && schedulerCfg.GetMaxPendingMRs(rigName) > 0 {
+		// counts as before (the status line shows the cap as off). The lookup
+		// runs before the slots are classified so a confirmed-missing active_mr
+		// frees its polecat's slot (hq-plvxni).
+		if classifyMRs && len(lookupIDs) > 0 && schedulerCfg != nil && schedulerCfg.GetMaxPendingMRs(rigName) > 0 {
 			lookup = lookupActiveMRs(rigBeads, lookupIDs, mrOnRigDB(townRoot, rigPath))
+		}
+		missingMRs := confirmedMissingMRs(lookupIDs, lookup)
+		for _, name := range polecatNames {
+			applyAgentFieldsToCapacitySnapshotWithMR(&snapshot, rigName, name, fieldsByName[name], activeWork[name], sessions, missingMRs)
+		}
+		if !classifyMRs {
+			continue
 		}
 		snapshot.countRigActiveMRs(rigName, activeMRs, lookup)
 	}
@@ -625,7 +662,18 @@ func listPolecatDirectoryNames(rigPath string) ([]string, error) {
 // active_mr (or ""). The caller classifies MRs per rig in one batched lookup
 // (countRigActiveMRs).
 func applyAgentFieldsToCapacitySnapshot(snapshot *polecatCapacitySnapshot, rigName, polecatName string, fields *beads.AgentFields, activeWork *beads.Issue, sessions polecatSessionSet) string {
-	item := buildPolecatInventoryItem(rigName, polecatName, fields, activeWork, sessions)
+	return applyAgentFieldsToCapacitySnapshotWithMR(snapshot, rigName, polecatName, fields, activeWork, sessions, nil)
+}
+
+// applyAgentFieldsToCapacitySnapshotWithMR is applyAgentFieldsToCapacitySnapshot
+// with the rig's confirmed-missing MRs (confirmedMissingMRs): a polecat whose
+// active_mr is among them is classified as if it had none, so a clean idle
+// polecat counts as reusable idle instead of pending_mr or recovery_blocked
+// (hq-plvxni: thunder, then rust, on 5 Dec). Scheduling only: reuse re-decides
+// under the polecat lock from live git state.
+func applyAgentFieldsToCapacitySnapshotWithMR(snapshot *polecatCapacitySnapshot, rigName, polecatName string, fields *beads.AgentFields, activeWork *beads.Issue, sessions polecatSessionSet, missingMRs map[string]bool) string {
+	missing := fields != nil && missingMRs[strings.TrimSpace(fields.ActiveMR)]
+	item := buildPolecatInventoryItemWithMR(rigName, polecatName, fields, assessPolecatAssignedIssueWork(activeWork), sessions, missing)
 	before := snapshot.capacityUsed
 	applyWorkstateDispositionToCapacitySnapshot(snapshot, item.State, item.Disposition)
 	// Only a session the snapshot saw running and still judged non-counting is

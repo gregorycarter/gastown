@@ -80,6 +80,14 @@ func buildPolecatInventoryItem(rigName, polecatName string, fields *beads.AgentF
 }
 
 func buildPolecatInventoryItemFromEvidence(rigName, polecatName string, fields *beads.AgentFields, activeWorkEvidence polecatActiveWorkEvidence, sessions polecatSessionSet) polecatInventoryItem {
+	return buildPolecatInventoryItemWithMR(rigName, polecatName, fields, activeWorkEvidence, sessions, false)
+}
+
+// buildPolecatInventoryItemWithMR is buildPolecatInventoryItemFromEvidence with
+// one more fact: activeMRMissing is true only when a SUCCESSFUL batched lookup
+// confirmed the active_mr does not exist (a closed MR wisp, purged). The MR
+// then no longer blocks; every other blocker still applies (hq-plvxni).
+func buildPolecatInventoryItemWithMR(rigName, polecatName string, fields *beads.AgentFields, activeWorkEvidence polecatActiveWorkEvidence, sessions polecatSessionSet, activeMRMissing bool) polecatInventoryItem {
 	sessionName, running := sessions.lookup(rigName, polecatName)
 	item := polecatInventoryItem{
 		Rig:            rigName,
@@ -147,7 +155,7 @@ func buildPolecatInventoryItemFromEvidence(rigName, polecatName string, fields *
 			input.ActiveWorkBlocker = fmt.Sprintf("hook_bead=%s status=unverified", hookBead)
 		}
 	}
-	if item.ActiveMR != "" {
+	if item.ActiveMR != "" && !activeMRMissing {
 		input.ActiveMRBlocker = "active_mr=" + item.ActiveMR + " status=unknown"
 	}
 
