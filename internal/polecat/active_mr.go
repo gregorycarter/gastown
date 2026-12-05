@@ -20,9 +20,22 @@ import (
 // with no record that their MRs had ever closed.
 const DefaultPhantomMRAge = 24 * time.Hour
 
+// MissingActiveMRAge is how old a polecat's completion (CompletionTime) must be
+// before a DEFINITIVELY missing active_mr (beads.ErrNotFound: a closed MR wisp
+// that was purged) can count as stale on the moved-on paths below (hq-plvxni).
+// A younger absence is the window in which the MR bead may not exist yet or
+// reconcile may still repair the pointer.
+const MissingActiveMRAge = time.Hour
+
 // IssueReader is the subset of beads lookup needed to classify active_mr.
 type IssueReader interface {
 	Show(issueID string) (*beads.Issue, error)
+}
+
+// SourceMRLister lists a source issue's live merge requests (open, blocked or
+// in_progress). *beads.Beads implements it with FindPendingMRsForIssue.
+type SourceMRLister interface {
+	FindPendingMRsForIssue(issueID string) ([]*beads.Issue, error)
 }
 
 // ActiveMRInput describes the active merge-request context for a polecat.
@@ -49,6 +62,27 @@ type ActiveMRInput struct {
 
 	// Now overrides the clock in tests.
 	Now time.Time
+
+	// Polecat, Assignee, Branch and HookBead identify the polecat whose
+	// active_mr this is (hq-plvxni). With at least one of Polecat, Assignee or
+	// Branch set, a missing or terminal active_mr is also stale when the work
+	// has moved on although the source is still open:
+	//   - the source has a live MR (open, blocked or in_progress) of ANOTHER
+	//     worker: it was re-dispatched (a missing active_mr must be definitive
+	//     and older than MissingActiveMRAge);
+	//   - the active_mr is definitively missing and older than
+	//     MissingActiveMRAge, the source is neither hooked nor assigned to this
+	//     polecat, and git is safe (RequireGitSafe and GitSafe: branch pushed,
+	//     worktree clean).
+	// A lookup error on any of these reads keeps the MR pending.
+	Polecat  string // e.g. "rust"
+	Assignee string // e.g. "kasb_core/polecats/rust"
+	Branch   string // this polecat's branch
+	HookBead string // this polecat's hook bead, if any
+
+	// SourceMRs lists the source's live MRs. Nil uses the reader when it
+	// implements SourceMRLister.
+	SourceMRs SourceMRLister
 }
 
 // ActiveMRAssessment is the shared active_mr classification used by recovery,
@@ -67,6 +101,15 @@ type ActiveMRAssessment struct {
 	// resolves in no database and the completion is older than
 	// PhantomReleaseAfter — not because the source was proven terminal.
 	PhantomReleased bool
+
+	// ReassignedTo is the live MR of another worker for the same source that
+	// released this hold: the work was re-dispatched (hq-plvxni).
+	ReassignedTo string
+
+	// MissingReleased records that the hold was dropped because the MR is
+	// definitively missing, old, the source is not this polecat's any more and
+	// its branch is pushed with a clean worktree (hq-plvxni).
+	MissingReleased bool
 }
 
 // AssessActiveMR returns whether active_mr still represents work pending in the
@@ -86,13 +129,13 @@ func AssessActiveMR(reader IssueReader, in ActiveMRInput) ActiveMRAssessment {
 	mr, err := reader.Show(mrID)
 	if err != nil {
 		if errors.Is(err, beads.ErrNotFound) {
-			return assessStaleActiveMR(reader, in, result, "missing", nil)
+			return assessStaleActiveMR(reader, in, result, "missing", nil, true)
 		}
 		result.Reason = fmt.Sprintf("active_mr=%s status=lookup_error: %v", mrID, err)
 		return result
 	}
 	if mr == nil {
-		return assessStaleActiveMR(reader, in, result, "missing", nil)
+		return assessStaleActiveMR(reader, in, result, "missing", nil, false)
 	}
 
 	result.MRStatus = mr.Status
@@ -100,10 +143,12 @@ func AssessActiveMR(reader IssueReader, in ActiveMRInput) ActiveMRAssessment {
 		result.Reason = fmt.Sprintf("active_mr=%s status=%s", mrID, mr.Status)
 		return result
 	}
-	return assessStaleActiveMR(reader, in, result, mr.Status, mr)
+	return assessStaleActiveMR(reader, in, result, mr.Status, mr, false)
 }
 
-func assessStaleActiveMR(reader IssueReader, in ActiveMRInput, result ActiveMRAssessment, mrStatus string, mr *beads.Issue) ActiveMRAssessment {
+// assessStaleActiveMR classifies a missing or terminal active_mr. definitive
+// is true only when the MR lookup returned the typed beads.ErrNotFound.
+func assessStaleActiveMR(reader IssueReader, in ActiveMRInput, result ActiveMRAssessment, mrStatus string, mr *beads.Issue, definitive bool) ActiveMRAssessment {
 	result.MRStatus = mrStatus
 	result.Stale = true
 	sourceIssue := sourceIssueForActiveMR(in.SourceIssueHint, mr)
@@ -122,6 +167,27 @@ func assessStaleActiveMR(reader IssueReader, in ActiveMRInput, result ActiveMRAs
 			return result
 		}
 		result.Reason = fmt.Sprintf("active_mr=%s status=%s %s", result.ActiveMR, mrStatus, reason)
+		if in.RequireGitSafe && !in.GitSafe {
+			return result // never release a hold over unsafe git state
+		}
+		if other, why := reassignedSourceMR(reader, in, sourceIssue, mrStatus, definitive); other != "" {
+			result.Pending = false
+			result.Reason = ""
+			result.ReassignedTo = other
+			log.Printf("polecat: releasing active_mr=%s (status=%s) — source %s was re-dispatched: %s", result.ActiveMR, mrStatus, sourceIssue, why)
+			return result
+		} else if why != "" {
+			result.Reason += " " + why
+		}
+		if ok, why := abandonedMissingActiveMR(reader, in, sourceIssue, mrStatus, definitive); ok {
+			result.Pending = false
+			result.Reason = ""
+			result.MissingReleased = true
+			log.Printf("polecat: releasing active_mr=%s — definitively missing, %s", result.ActiveMR, why)
+			return result
+		} else if why != "" {
+			result.Reason += " " + why
+		}
 		return result
 	}
 	if in.RequireGitSafe && !in.GitSafe {
@@ -220,4 +286,189 @@ func sourceIssueOrUnknown(sourceIssue string) string {
 		return "<unknown>"
 	}
 	return sourceIssue
+}
+
+// identityKnown reports whether the input names the polecat at all.
+func (in ActiveMRInput) identityKnown() bool {
+	return strings.TrimSpace(in.Polecat) != "" || strings.TrimSpace(in.Assignee) != "" || strings.TrimSpace(in.Branch) != ""
+}
+
+// ownsWorker reports whether an MR worker or issue assignee names this
+// polecat. It errs towards "mine": a false "mine" only keeps a hold.
+func (in ActiveMRInput) ownsWorker(who string) bool {
+	who = strings.TrimSpace(who)
+	if who == "" {
+		return false
+	}
+	if a := strings.TrimSpace(in.Assignee); a != "" && who == a {
+		return true
+	}
+	name := strings.TrimSpace(in.Polecat)
+	if name == "" {
+		if a := strings.TrimSpace(in.Assignee); a != "" {
+			name = a[strings.LastIndex(a, "/")+1:]
+		}
+	}
+	return name != "" && (who == name || strings.HasSuffix(who, "/"+name))
+}
+
+// ownsBranch reports whether an MR branch is this polecat's. It errs towards
+// "mine" (any polecat/<name>/ branch).
+func (in ActiveMRInput) ownsBranch(branch string) bool {
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		return false
+	}
+	if b := strings.TrimSpace(in.Branch); b != "" && branch == b {
+		return true
+	}
+	name := strings.TrimSpace(in.Polecat)
+	if name == "" {
+		if a := strings.TrimSpace(in.Assignee); a != "" {
+			name = a[strings.LastIndex(a, "/")+1:]
+		}
+	}
+	return name != "" && strings.HasPrefix(branch, "polecat/"+name+"/")
+}
+
+// missingOldEnough reports whether a definitively missing active_mr is older
+// than MissingActiveMRAge by the agent's completion_time, and not resolvable
+// in the town database either. Unknown age or a town lookup error is false.
+func missingOldEnough(in ActiveMRInput) (bool, string) {
+	if in.TownReader != nil {
+		if issue, err := in.TownReader.Show(strings.TrimSpace(in.ActiveMR)); err == nil && issue != nil {
+			return false, "mr_town=present"
+		} else if err != nil && !errors.Is(err, beads.ErrNotFound) {
+			return false, "mr_town=lookup_error"
+		}
+	}
+	at, err := time.Parse(time.RFC3339, strings.TrimSpace(in.CompletionTime))
+	if err != nil {
+		return false, "mr_missing_age=unknown"
+	}
+	now := in.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if age := now.Sub(at); age <= MissingActiveMRAge {
+		return false, fmt.Sprintf("mr_missing_age=%s", age.Round(time.Minute))
+	}
+	return true, ""
+}
+
+// sourceMRLister returns the lister to use, or nil.
+func sourceMRLister(reader IssueReader, in ActiveMRInput) SourceMRLister {
+	if in.SourceMRs != nil {
+		return in.SourceMRs
+	}
+	if l, ok := reader.(SourceMRLister); ok {
+		return l
+	}
+	return nil
+}
+
+// liveSourceMRs returns the source's live MRs other than active_mr, split into
+// this polecat's and other workers'. ok is false on a lookup error or an MR
+// that cannot be attributed to a worker (fail closed).
+func liveSourceMRs(lister SourceMRLister, in ActiveMRInput, sourceIssue string) (mine, others []string, ok bool, why string) {
+	mrs, err := lister.FindPendingMRsForIssue(sourceIssue)
+	if err != nil {
+		return nil, nil, false, fmt.Sprintf("source_mrs=lookup_error: %v", err)
+	}
+	for _, mr := range mrs {
+		if mr == nil || mr.ID == strings.TrimSpace(in.ActiveMR) {
+			continue
+		}
+		switch beads.IssueStatus(mr.Status) {
+		case beads.StatusOpen, beads.StatusBlocked, beads.StatusInProgress:
+		default:
+			continue
+		}
+		fields := beads.ParseMRFields(mr)
+		if fields == nil || normalizeSourceIssue(fields.SourceIssue) != sourceIssue {
+			continue
+		}
+		switch {
+		case in.ownsWorker(fields.Worker) || in.ownsBranch(fields.Branch):
+			mine = append(mine, mr.ID)
+		case strings.TrimSpace(fields.Worker) != "" || strings.TrimSpace(fields.Branch) != "":
+			others = append(others, mr.ID)
+		default:
+			return nil, nil, false, fmt.Sprintf("source_mr=%s worker=unknown", mr.ID)
+		}
+	}
+	return mine, others, true, ""
+}
+
+// reassignedSourceMR returns another worker's live MR for sourceIssue when the
+// work was re-dispatched (hq-plvxni, thunder vs rust on kasb-6d2qm.1), or ""
+// with a diagnostic. A missing active_mr must be definitive and old enough; a
+// live MR of this polecat's own keeps the hold.
+func reassignedSourceMR(reader IssueReader, in ActiveMRInput, sourceIssue, mrStatus string, definitive bool) (string, string) {
+	if sourceIssue == "" || !in.identityKnown() {
+		return "", ""
+	}
+	if mrStatus == "missing" {
+		if !definitive {
+			return "", ""
+		}
+		if ok, why := missingOldEnough(in); !ok {
+			return "", why
+		}
+	}
+	lister := sourceMRLister(reader, in)
+	if lister == nil {
+		return "", ""
+	}
+	mine, others, ok, why := liveSourceMRs(lister, in, sourceIssue)
+	if !ok {
+		return "", why
+	}
+	if len(mine) > 0 {
+		return "", fmt.Sprintf("source_mr=%s (this polecat's)", mine[0])
+	}
+	if len(others) == 0 {
+		return "", ""
+	}
+	return others[0], fmt.Sprintf("live MR %s of another worker", others[0])
+}
+
+// abandonedMissingActiveMR reports whether a definitively missing active_mr
+// is debris although the source is open (hq-plvxni, rust on kasb-6d2qm.1):
+// older than MissingActiveMRAge, the source neither hooked nor assigned to
+// this polecat, no live MR of this polecat for it, and the branch pushed with
+// a clean worktree. Any lookup error is false.
+func abandonedMissingActiveMR(reader IssueReader, in ActiveMRInput, sourceIssue, mrStatus string, definitive bool) (bool, string) {
+	if mrStatus != "missing" || !definitive || sourceIssue == "" || !in.identityKnown() {
+		return false, ""
+	}
+	if !in.RequireGitSafe || !in.GitSafe {
+		return false, ""
+	}
+	if ok, why := missingOldEnough(in); !ok {
+		return false, why
+	}
+	if strings.TrimSpace(in.HookBead) == sourceIssue {
+		return false, "source_hooked=this_polecat"
+	}
+	issue, err := reader.Show(sourceIssue)
+	if err != nil || issue == nil {
+		return false, ""
+	}
+	if in.ownsWorker(issue.Assignee) {
+		return false, "source_assignee=this_polecat"
+	}
+	if issue.Status == beads.StatusHooked && strings.TrimSpace(issue.Assignee) == "" {
+		return false, "source_hooked=unknown_owner"
+	}
+	if lister := sourceMRLister(reader, in); lister != nil {
+		mine, _, ok, why := liveSourceMRs(lister, in, sourceIssue)
+		if !ok {
+			return false, why
+		}
+		if len(mine) > 0 {
+			return false, fmt.Sprintf("source_mr=%s (this polecat's)", mine[0])
+		}
+	}
+	return true, fmt.Sprintf("source %s (%s) not this polecat's, branch pushed and clean", sourceIssue, issue.Status)
 }

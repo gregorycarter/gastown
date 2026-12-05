@@ -1362,6 +1362,15 @@ func (m *Manager) phantomMRAge() time.Duration {
 	return DefaultPhantomMRAge
 }
 
+// hookBeadForActiveMR returns the agent's hook bead (after any stale-hook
+// clearing), or "".
+func hookBeadForActiveMR(fields *beads.AgentFields) string {
+	if fields == nil {
+		return ""
+	}
+	return strings.TrimSpace(fields.HookBead)
+}
+
 func activeMRRemovalBlocker(reader IssueReader, fields *beads.AgentFields) string {
 	return activeMRRemovalBlockerWithTown(reader, nil, fields, 0)
 }
@@ -2542,6 +2551,12 @@ func (m *Manager) workstateInput(name string, state State, issue string, screen 
 			TownReader:          m.agentBeads(),
 			CompletionTime:      completionTime,
 			PhantomReleaseAfter: m.phantomMRAge(),
+			// hq-plvxni: identity for the moved-on (re-dispatched or
+			// unassigned) stale cases.
+			Polecat:  name,
+			Assignee: m.assigneeID(name),
+			Branch:   input.Branch,
+			HookBead: hookBeadForActiveMR(fields),
 		})
 		if assessment.Pending {
 			input.ActiveMRBlocker = assessment.Reason

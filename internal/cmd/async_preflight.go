@@ -3,7 +3,9 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -151,22 +153,48 @@ var mqPreflightPruneCmd = &cobra.Command{
 		}
 		b := mqResumeBeads(town, args[0])
 		res := asyncpreflight.Prune(filepath.Join(town, args[0]), time.Now(), mrStateFromBeads(b.Show))
-		for _, p := range res.Stopped {
-			fmt.Fprintf(cmd.OutOrStdout(), "stopped\t%s\n", p)
-		}
-		for _, p := range res.Removed {
-			fmt.Fprintf(cmd.OutOrStdout(), "removed\t%s\n", p)
-		}
+		printPreflightPrune(cmd.OutOrStdout(), res)
 		return nil
 	},
 }
 
+// printPreflightPrune reports a prune pass; a stop for a purged MR carries the
+// mr-missing reason, and a pass whose MRs all came back missing says so
+// (hq-plvxni).
+func printPreflightPrune(out io.Writer, res asyncpreflight.PruneResult) {
+	if res.MissingMRsIgnored > 0 {
+		fmt.Fprintf(out, "skipped\t%s: all %d markers' MRs came back not-found; treated as a lookup or routing failure, nothing stopped\n",
+			asyncpreflight.PruneReasonMRMissing, res.MissingMRsIgnored)
+	}
+	for _, p := range res.Stopped {
+		if reason := res.StopReasons[p]; reason != "" {
+			fmt.Fprintf(out, "stopped\t%s\t%s\n", p, reason)
+			continue
+		}
+		fmt.Fprintf(out, "stopped\t%s\n", p)
+	}
+	for _, p := range res.Removed {
+		fmt.Fprintf(out, "removed\t%s\n", p)
+	}
+}
+
 // mrStateFromBeads adapts an MR lookup for asyncpreflight.Prune. A lookup
-// error is "unknown": nothing is pruned or stopped on a guess.
+// error is "unknown": nothing is pruned or stopped on a guess. The one
+// exception is the typed not-found (beads.ErrNotFound: the database answered
+// and has no such bead, e.g. a closed MR wisp that was purged), reported as
+// Missing; Prune treats that as closed only for runs older than an hour and
+// never when a whole pass comes back missing (hq-plvxni). A connection error,
+// a timeout or any other error stays unknown.
 func mrStateFromBeads(show func(string) (*beads.Issue, error)) func(string) asyncpreflight.MRState {
 	return func(id string) asyncpreflight.MRState {
 		mr, err := show(id)
-		if err != nil || mr == nil || mr.ID != id {
+		if err != nil {
+			if errors.Is(err, beads.ErrNotFound) {
+				return asyncpreflight.MRState{Missing: true}
+			}
+			return asyncpreflight.MRState{}
+		}
+		if mr == nil || mr.ID != id {
 			return asyncpreflight.MRState{}
 		}
 		return asyncpreflight.MRState{Known: true, Closed: mr.Status == "closed",
@@ -343,7 +371,8 @@ func startAsyncPreflightForDone(settings *config.RigSettings, rigPath, rigName, 
 	m, path, reused, err := asyncpreflight.Prepare(asyncpreflight.StartRequest{
 		RigPath: rigPath, Rig: rigName, Source: issueID, Branch: branch, Head: head,
 		Worktree: worktree, Prefix: settings.AsyncPreflightCommandOrDefault(), Args: preflightArgs,
-		Timeout: settings.AsyncPreflightTimeoutOrDefault(), QueueCap: settings.AsyncPreflightQueueCapOrDefault(), Now: now,
+		Timeout: settings.AsyncPreflightTimeoutOrDefault(), QueueCap: settings.AsyncPreflightQueueCapOrDefault(),
+		HangWindow: settings.AsyncPreflightHangWindowOrDefault(), Now: now,
 	})
 	if err != nil {
 		return nil, err

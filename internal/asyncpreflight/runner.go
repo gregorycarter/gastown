@@ -61,6 +61,15 @@ type RunDeps struct {
 	// Signals returns a fresh stop context for the one rerun after the host
 	// stopped the runner (default: SIGTERM, SIGINT and SIGHUP).
 	Signals func() (context.Context, context.CancelFunc)
+	// TreeCPU samples the accumulated CPU of every process below rootPid (the
+	// runner) for hang detection (default DescendantCPU). Nil turns hang
+	// detection off (hq-n546dg).
+	TreeCPU func(rootPid int) (map[int]time.Duration, error)
+	// HangWindow overrides the marker's hang window (tests); negative turns
+	// hang detection off.
+	HangWindow time.Duration
+	// HangSample overrides HangSampleInterval (tests).
+	HangSample time.Duration
 }
 
 // RecheckEnvironmentReason is passed to the one rerun of a preflight whose
@@ -79,6 +88,7 @@ func DefaultRunDeps() RunDeps {
 		Exec:     ExecInGroup,
 		Now:      time.Now,
 		Pressure: HostPressure,
+		TreeCPU:  DescendantCPU,
 		Signals: func() (context.Context, context.CancelFunc) {
 			return signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 		},
@@ -293,6 +303,20 @@ func Run(ctx context.Context, markerPath string, deps RunDeps) error {
 	if backstopMargin <= 0 {
 		backstopMargin = DefaultBackstopMargin
 	}
+	// hq-n546dg: hang detection. Off without a CPU sampler: a hang is declared
+	// only on positive evidence from both the log and the process tree.
+	hangWindow := m.HangWindow()
+	if deps.HangWindow != 0 {
+		hangWindow = deps.HangWindow
+	}
+	if deps.TreeCPU == nil || hangWindow < 0 {
+		hangWindow = 0
+	}
+	hangSample := deps.HangSample
+	if hangSample <= 0 {
+		hangSample = HangSampleInterval
+	}
+	runnerPid, logPath := os.Getpid(), m.Log // read by the heartbeat without the marker lock
 	// kasb-9oupz.70: tell the preflight where to report its heavy-work lease
 	// state. This runner process serves exactly one marker, so setting it in the
 	// environment is safe. A preflight that does not write the sentinel (an older
@@ -359,7 +383,7 @@ func Run(ctx context.Context, markerPath string, deps RunDeps) error {
 		outerCtx, cancelOuter := context.WithTimeout(runParent, queueCap+timeout+backstopMargin)
 		execCtx, cancelExec := context.WithCancelCause(outerCtx)
 		var superseded string   // guarded by mu
-		var timedOutKind string // "", "run" or "queue"; guarded by mu
+		var timedOutKind string // "", "run", "queue" or "hung"; guarded by mu
 		stop := make(chan struct{})
 		var wg sync.WaitGroup
 		wg.Add(1)
@@ -369,6 +393,10 @@ func Run(ctx context.Context, markerPath string, deps RunDeps) error {
 			defer t.Stop()
 			var leaseAt time.Time // acquisition time; zero until the lease is acquired
 			waiting := false      // the preflight reported it is queued for a lease
+			var hang *hangWatch   // nil when hang detection is off
+			if hangWindow > 0 {
+				hang = newHangWatch(hangWindow, hangSample)
+			}
 			for {
 				select {
 				case <-stop:
@@ -387,6 +415,9 @@ func Run(ctx context.Context, markerPath string, deps RunDeps) error {
 								acquired := leaseAt.UTC().Format(time.RFC3339Nano)
 								save(func(m *Marker) { m.LeaseAcquiredAt, m.LeaseWaiting = acquired, false })
 								fmt.Fprintf(logFile, "%s heavy-work lease acquired after %.0fs; the %s run timeout starts now (kasb-9oupz.70)\n", stamp(), s.QueueSeconds, timeout)
+								if hang != nil {
+									hang.reset() // the hang window starts at acquisition (hq-n546dg)
+								}
 							case LeasePhaseWaiting:
 								if !waiting {
 									waiting = true
@@ -435,6 +466,25 @@ func Run(ctx context.Context, markerPath string, deps RunDeps) error {
 						cancelExec(errors.New(why))
 						return
 					}
+					if hang == nil {
+						continue
+					}
+					if leaseAt.IsZero() && waiting {
+						// Queued for a heavy-work lease: never counts (kasb-9oupz.70).
+						hang.reset()
+						continue
+					}
+					if hang.observe(now,
+						func() (os.FileInfo, error) { return os.Stat(logPath) },
+						func() (map[int]time.Duration, error) { return deps.TreeCPU(runnerPid) }) {
+						mu.Lock()
+						timedOutKind = "hung"
+						mu.Unlock()
+						fmt.Fprintf(logFile, "%s no log output and no CPU in the preflight's process tree for %s; stopping it as hung (environmental, hq-n546dg)\n", stamp(), hang.quietFor(now).Round(time.Second))
+						writeStopRequest(markerPath, StopReasonHung)
+						cancelExec(errHung)
+						return
+					}
 				}
 			}
 		}()
@@ -471,6 +521,22 @@ func Run(ctx context.Context, markerPath string, deps RunDeps) error {
 				return finish(StatusError, reason, &exit, "")
 			}
 			continue
+		}
+		if tko == "hung" {
+			// hq-n546dg: a hang is environmental, never a test failure. Rerun once
+			// on the same head; a second hang (or a hang after the one rerun was
+			// spent) stays failed_hung for the patrol.
+			reason := fmt.Sprintf("preflight hung: no log output and no CPU in its process tree for %s (measured from lease acquisition) and was stopped; environmental, not a test failure (%s; hq-n546dg)", hangWindow, pressure())
+			if attempt == 1 && rerunnable(reason) {
+				_ = os.Remove(StopRequestPath(markerPath)) // the stop belonged to the hung attempt
+				continue
+			}
+			if attempt > 1 {
+				reason += "; the one --recheck-environment rerun was already used, no further retries"
+			}
+			raw, _ := json.Marshal(map[string]string{"head_sha": m.Head, "source_bead_id": m.Source, "status": ReceiptHung, "reason": reason})
+			_ = writeFileAtomic(m.ReceiptCopy, raw)
+			return finish(StatusError, reason, &exit, ReceiptHung)
 		}
 		if tko == "run" {
 			reason := fmt.Sprintf("preflight exceeded its %s timeout and was killed", timeout)

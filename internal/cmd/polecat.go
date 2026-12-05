@@ -1160,7 +1160,20 @@ func runPolecatCheckRecovery(cmd *cobra.Command, args []string) error {
 				SourceIssueHint: sourceHint,
 				RequireGitSafe:  true,
 				GitSafe:         gitSafe,
+				// hq-plvxni: a purged or closed active_mr whose source moved on
+				// (re-dispatched, or unassigned with this branch safe on origin)
+				// does not hold a recovery slot.
+				CompletionTime: fields.CompletionTime,
+				Polecat:        polecatName,
+				Assignee:       assignee,
+				Branch:         p.Branch,
+				HookBead:       hookBead,
 			})
+			if activeMRAssessment.ReassignedTo != "" {
+				status.Diagnostics = append(status.Diagnostics, fmt.Sprintf("active_mr=%s stale: source re-dispatched to %s", fields.ActiveMR, activeMRAssessment.ReassignedTo))
+			} else if activeMRAssessment.MissingReleased {
+				status.Diagnostics = append(status.Diagnostics, fmt.Sprintf("active_mr=%s stale: missing, source not this polecat's, branch pushed and clean", fields.ActiveMR))
+			}
 			if status.Issue == "" && activeMRAssessment.SourceIssue != "" {
 				status.Issue = activeMRAssessment.SourceIssue
 			}

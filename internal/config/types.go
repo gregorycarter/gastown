@@ -807,6 +807,34 @@ type DeliveryConfig struct {
 	// lease_wait_exhausted result (lease starvation), never failed_timeout.
 	// Default 6h (kasb-9oupz.70).
 	AsyncPreflightQueueCap string `json:"async_preflight_queue_cap,omitempty"`
+
+	// AsyncPreflightHangWindow is how long an async preflight may show neither
+	// log growth nor CPU in its process tree, measured from heavy-work lease
+	// acquisition, before the runner stops it as hung, records failed_hung
+	// (environmental, never a test failure) and reruns it once on the same
+	// head. A Go duration ("15m"); "off" or "0" turns hang detection off.
+	// Default 15m (hq-n546dg).
+	AsyncPreflightHangWindow string `json:"async_preflight_hang_window,omitempty"`
+}
+
+// DefaultAsyncPreflightHangWindow is used when AsyncPreflightHangWindow is empty or invalid.
+const DefaultAsyncPreflightHangWindow = 15 * time.Minute
+
+// AsyncPreflightHangWindowOrDefault returns the configured hang window; a
+// negative value means hang detection is off.
+func (s *RigSettings) AsyncPreflightHangWindowOrDefault() time.Duration {
+	if s != nil && s.Delivery != nil {
+		switch v := strings.TrimSpace(s.Delivery.AsyncPreflightHangWindow); v {
+		case "":
+		case "off", "0":
+			return -1
+		default:
+			if d, err := time.ParseDuration(v); err == nil && d > 0 {
+				return d
+			}
+		}
+	}
+	return DefaultAsyncPreflightHangWindow
 }
 
 // DefaultAsyncPreflightTimeout is used when AsyncPreflightTimeout is empty or invalid.

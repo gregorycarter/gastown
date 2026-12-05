@@ -20,7 +20,10 @@ type StartRequest struct {
 	Args     []string      // the polecat's preflight arguments
 	Timeout  time.Duration // hard timeout of the run (0: DefaultTimeout)
 	QueueCap time.Duration // cap on the heavy-work lease wait (0: DefaultQueueCap)
-	Now      time.Time
+	// HangWindow is the no-progress window of hang detection (0:
+	// DefaultHangWindow; negative: off) (hq-n546dg).
+	HangWindow time.Duration
+	Now        time.Time
 }
 
 // gt owns these: they bind the receipt to the submitted head.
@@ -103,6 +106,12 @@ func Prepare(req StartRequest) (m *Marker, path string, reused bool, err error) 
 		CreatedAt:     req.Now.UTC().Format(time.RFC3339Nano),
 		TimeoutSecs:   int(req.Timeout / time.Second),
 		QueueCapSecs:  int(req.QueueCap / time.Second),
+	}
+	switch {
+	case req.HangWindow < 0:
+		m.HangWindowSecs = -1
+	case req.HangWindow > 0:
+		m.HangWindowSecs = max(1, int(req.HangWindow/time.Second))
 	}
 	if err := Create(path, m); err != nil {
 		return nil, "", false, err

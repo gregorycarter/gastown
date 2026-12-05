@@ -160,6 +160,10 @@ type Marker struct {
 	// for a heavy-work lease; the run is then bounded by the queue cap, not the
 	// run timeout (kasb-9oupz.70).
 	LeaseWaiting bool `json:"lease_waiting,omitempty"`
+	// HangWindowSecs is how long the run may show neither log growth nor CPU
+	// in its process tree before the runner stops it as hung (hq-n546dg).
+	// 0 is DefaultHangWindow; negative turns hang detection off.
+	HangWindowSecs int `json:"hang_window_seconds,omitempty"`
 }
 
 var (
@@ -350,12 +354,45 @@ func Live(m *Marker, now time.Time) bool {
 // (PID and start time match). The runner then kills the preflight's process
 // group and records an error. Returns whether a signal was sent.
 func Stop(markerPath string, m *Marker) bool {
+	return StopWithReason(markerPath, m, "")
+}
+
+// StopWithReason is Stop with a reason recorded in the stop-request sidecar
+// and the run log (for example "mr-missing", hq-plvxni).
+func StopWithReason(markerPath string, m *Marker, reason string) bool {
 	if m == nil || (m.Status != StatusRunning && m.Status != StatusStarting) || !runnerPresent(m) {
 		return false
 	}
 	// hq-y1q7ew: mark the stop as gt's own, so the runner does not rerun.
-	_ = os.WriteFile(StopRequestPath(markerPath), []byte(time.Now().UTC().Format(time.RFC3339Nano)+"\n"), 0o644)
+	writeStopRequest(markerPath, reason)
+	if reason != "" && m.Log != "" {
+		if f, err := os.OpenFile(m.Log, os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
+			fmt.Fprintf(f, "%s gt asked the runner (pid %d) to stop: %s\n", time.Now().UTC().Format(time.RFC3339Nano), m.PID, reason)
+			_ = f.Close()
+		}
+	}
 	return killProcess(m.PID, syscall.SIGTERM) == nil
+}
+
+// writeStopRequest writes the stop-request sidecar: a timestamp and, when
+// given, the reason ("hung", "mr-missing").
+func writeStopRequest(markerPath, reason string) {
+	line := time.Now().UTC().Format(time.RFC3339Nano)
+	if reason != "" {
+		line += " " + reason
+	}
+	_ = os.WriteFile(StopRequestPath(markerPath), []byte(line+"\n"), 0o644)
+}
+
+// StopRequestReason returns the reason recorded in a marker's stop-request
+// sidecar ("" when there is none or it has no reason).
+func StopRequestReason(markerPath string) string {
+	raw, err := os.ReadFile(StopRequestPath(markerPath))
+	if err != nil {
+		return ""
+	}
+	_, reason, _ := strings.Cut(strings.TrimSpace(string(raw)), " ")
+	return strings.TrimSpace(reason)
 }
 
 // killProcess is syscall.Kill; tests replace it.
