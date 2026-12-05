@@ -254,3 +254,25 @@ func TestActiveMRUsesReaderAsSourceMRLister(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+// Review: if the source's live-MR listing returns active_mr itself as live,
+// the not-found was wrong; the hold stays.
+func TestActiveMRListedLiveKeepsTheHold(t *testing.T) {
+	reader := fakeActiveMRReader{issues: map[string]*beads.Issue{movedOnSource: {ID: movedOnSource, Status: "open"}}}
+	self := &beads.Issue{ID: "kasb-wisp-bs8c54", Status: "open", Description: "branch: polecat/thunder/kasb-6d2qm.1+abc123\nsource_issue: kasb-6d2qm.1\nworker: thunder\n"}
+	in := thunderInput()
+	in.SourceMRs = fakeSourceMRs{mrs: map[string][]*beads.Issue{movedOnSource: {self, rustLiveMR()}}}
+	got := AssessActiveMR(reader, in)
+	if !got.Pending || got.ReassignedTo != "" || got.MissingReleased {
+		t.Fatalf("hold released although active_mr is listed live: %+v", got)
+	}
+	if !strings.Contains(got.Reason, "listed live") {
+		t.Fatalf("reason %q", got.Reason)
+	}
+	// The rust path is guarded the same way.
+	r := rustInput()
+	r.SourceMRs = fakeSourceMRs{mrs: map[string][]*beads.Issue{movedOnSource: {rustLiveMR()}}}
+	if got := AssessActiveMR(reader, r); !got.Pending {
+		t.Fatalf("rust released although its active_mr is listed live: %+v", got)
+	}
+}

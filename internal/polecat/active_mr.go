@@ -376,13 +376,18 @@ func liveSourceMRs(lister SourceMRLister, in ActiveMRInput, sourceIssue string) 
 		return nil, nil, false, fmt.Sprintf("source_mrs=lookup_error: %v", err)
 	}
 	for _, mr := range mrs {
-		if mr == nil || mr.ID == strings.TrimSpace(in.ActiveMR) {
+		if mr == nil {
 			continue
 		}
 		switch beads.IssueStatus(mr.Status) {
 		case beads.StatusOpen, beads.StatusBlocked, beads.StatusInProgress:
 		default:
 			continue
+		}
+		if mr.ID == strings.TrimSpace(in.ActiveMR) {
+			// The listing shows active_mr itself as live: the not-found (or
+			// terminal read) was wrong. Keep the hold.
+			return nil, nil, false, fmt.Sprintf("active_mr=%s listed live (status=%s)", mr.ID, mr.Status)
 		}
 		fields := beads.ParseMRFields(mr)
 		if fields == nil || normalizeSourceIssue(fields.SourceIssue) != sourceIssue {
