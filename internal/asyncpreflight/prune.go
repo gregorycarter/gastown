@@ -150,7 +150,7 @@ func runStartedBefore(m *Marker, now time.Time, d time.Duration) bool {
 }
 
 func removeRun(markerPath string) {
-	for _, p := range []string{markerPath, LogPath(markerPath), ReceiptCopyPath(markerPath), MRSidecarPath(markerPath), StopRequestPath(markerPath)} {
+	for _, p := range []string{markerPath, LogPath(markerPath), ReceiptCopyPath(markerPath), MRSidecarPath(markerPath), StopRequestPath(markerPath), HungNotedPath(markerPath)} {
 		_ = os.Remove(p)
 	}
 }

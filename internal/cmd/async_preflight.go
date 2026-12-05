@@ -30,6 +30,10 @@ import (
 const (
 	preflightGateExitPending  = 10
 	preflightGateExitNeedsFix = 11
+	// preflightGateExitHung: hung twice (failed_hung, environmental). Not 10:
+	// the lander's land rush passes a pending MR; a hung MR must never land
+	// unproven. Any code other than 0/10/11 is a fail-closed skip there.
+	preflightGateExitHung = 12
 )
 
 var (
@@ -77,6 +81,10 @@ var mqPreflightGateCmd = &cobra.Command{
            With --apply the carry-over is recorded on the MR
            (preflight_receipt_carried_from/_to/_patch_id) (exit 0)
   pending  the preflight is still running: skip this MR, do not block (exit 10)
+  hung     the preflight hung on its run and its one rerun (failed_hung):
+           environmental, not the worker's code. Not landable, never
+           needs-repair; with --apply a comment is added once for the patrol
+           (exit 12)
   failed   / lost / invalid / moved: not landable (exit 11); with --apply the MR
            is set blocked + needs-repair with a correction_reason, which the
            Kasb same-MR repair sweep returns to the original worker.
@@ -123,6 +131,8 @@ other than the preflighted one is "moved".`,
 			return nil
 		case res.State == asyncpreflight.GatePending:
 			return NewSilentExit(preflightGateExitPending)
+		case res.State == asyncpreflight.GateHung:
+			return NewSilentExit(preflightGateExitHung)
 		default:
 			return NewSilentExit(preflightGateExitNeedsFix)
 		}
@@ -243,6 +253,19 @@ func runPreflightGate(rigPath, mrID, branchHead string, apply bool, d preflightG
 		if stop(res.Marker, res.Run) {
 			res.Reason += "; superseded runner stopped"
 		}
+	}
+	if apply && res.State == asyncpreflight.GateHung {
+		// hq-n546dg: a hang is environmental. Leave the MR as it is (no
+		// needs-repair, no worker repair); note it once for the patrol.
+		noted := asyncpreflight.HungNotedPath(res.Marker)
+		if _, err := os.Stat(noted); err != nil {
+			stamp := d.now().UTC().Format(time.RFC3339)
+			if err := d.comment(mrID, fmt.Sprintf("preflight-gate %s: %s (hq-n546dg). %s", stamp, asyncpreflight.GateHungNote, res.Reason)); err == nil {
+				_ = os.WriteFile(noted, []byte(stamp+"\n"), 0o644)
+				return res, true, nil
+			}
+		}
+		return res, false, nil
 	}
 	if !apply || !res.NeedsFix() || mr.Status != "open" {
 		return res, false, nil

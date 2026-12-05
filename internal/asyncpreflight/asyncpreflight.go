@@ -53,7 +53,19 @@ const (
 	GateLost    = "lost"    // runner vanished without a result; needs-fix
 	GateInvalid = "invalid" // marker missing/mismatched/outside the run dir; needs-fix
 	GateMoved   = "moved"   // branch head differs from the proven head; needs-fix
+	// GateHung: the preflight was stopped as hung on its run and on its one
+	// rerun (failed_hung, hq-n546dg). Environmental, never the worker's code:
+	// not landable and not needs-fix. The MR stays as it is for the patrol; a
+	// later gt done --async-preflight on the head retires the marker and reruns.
+	GateHung = "hung"
 )
+
+// GateHungNote is the MR comment and reason prefix for GateHung.
+const GateHungNote = "preflight hung twice (environmental); patrol to investigate"
+
+// HungNotedPath records that the gate already commented on an MR about this
+// run's hang, so a lander asking every cycle comments once.
+func HungNotedPath(markerPath string) string { return sibling(markerPath, ".hung-noted") }
 
 // HeartbeatInterval is how often the runner refreshes heartbeat_at.
 const HeartbeatInterval = 30 * time.Second
@@ -565,6 +577,11 @@ func Evaluate(rigPath string, f MRFields, branchHead string, now time.Time) Gate
 		res.State, res.Reason = GatePassed, fmt.Sprintf("preflight %s for %s (receipt %s)", r.Status, short(m.Head), m.ReceiptCopy)
 		return res
 	case StatusFailed, StatusError:
+		if m.ReceiptStatus == ReceiptHung {
+			res.State = GateHung
+			res.Reason = fmt.Sprintf("%s: %s; log %s", GateHungNote, firstNonEmpty(m.Reason, "see log"), m.Log)
+			return res
+		}
 		res.State = GateFailed
 		res.Reason = fmt.Sprintf("async preflight %s for %s: %s; log %s", firstNonEmpty(m.ReceiptStatus, m.Status), short(m.Head), firstNonEmpty(m.Reason, "see log"), m.Log)
 		return res

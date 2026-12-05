@@ -156,7 +156,7 @@ func Retire(markerPath string, now time.Time) (bool, error) {
 		return false, fmt.Errorf("async preflight runner pid %d for %s@%s is still alive; asked it to stop, retry once it has exited", m.PID, m.Source, short(m.Head))
 	}
 	stamp := now.UnixNano()
-	for _, p := range []string{MRSidecarPath(markerPath), ReceiptCopyPath(markerPath), LogPath(markerPath), StopRequestPath(markerPath), markerPath} {
+	for _, p := range []string{MRSidecarPath(markerPath), ReceiptCopyPath(markerPath), LogPath(markerPath), StopRequestPath(markerPath), HungNotedPath(markerPath), markerPath} {
 		if _, statErr := os.Lstat(p); statErr != nil {
 			continue
 		}
