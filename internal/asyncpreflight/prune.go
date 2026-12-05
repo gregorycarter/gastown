@@ -66,12 +66,23 @@ type PruneResult struct {
 //
 // hq-plvxni: an MR that is definitively missing (closed and then purged) counts
 // as closed for stopping a live runner, but only when the run started more than
-// MissingMRMinAge ago, and never when every marker with an MR id in this pass
-// came back missing (at least two): that looks like a lookup or routing
+// MissingMRMinAge ago, the marker's source bead reads from the same database
+// (PruneWithSourceCheck), and never when every marker with an MR id in this
+// pass came back missing (at least two): that looks like a lookup or routing
 // failure, not a set of purged MRs. A missing MR never removes a marker by
 // itself (removal waits for StaleAfter), so a wrong not-found cannot delete
 // the proof a still-open MR's gate would read.
 func Prune(rigPath string, now time.Time, mrState func(mrID string) MRState) PruneResult {
+	return PruneWithSourceCheck(rigPath, now, mrState, nil)
+}
+
+// PruneWithSourceCheck is Prune with a positive control for a missing MR
+// (hq-plvxni review): a not-found counts as closed only if sourceReadable
+// reads the marker's SOURCE bead from the same database right after it. A
+// "not found" can be a routing failure ("database not found" maps to
+// beads.ErrNotFound too); the source lookup proves the database answered.
+// A nil sourceReadable, or a failed source lookup, keeps the run.
+func PruneWithSourceCheck(rigPath string, now time.Time, mrState func(mrID string) MRState, sourceReadable func(sourceID string) bool) PruneResult {
 	var res PruneResult
 	files, _ := filepath.Glob(filepath.Join(Dir(rigPath), "*.json"))
 	type entry struct {
@@ -112,6 +123,11 @@ func Prune(rigPath string, now time.Time, mrState func(mrID string) MRState) Pru
 		live := Live(m, now)
 		superseded := st.Known && (st.Closed || (st.Head != "" && st.Head != m.Head))
 		mrMissing := !st.Known && st.Missing && !routingSuspect && runStartedBefore(m, now, MissingMRMinAge)
+		if mrMissing && (!live || sourceReadable == nil || m.Source == "" || !sourceReadable(m.Source)) {
+			// Only a live run is ever stopped, so only it pays for the control
+			// read; without a readable source the not-found is unproven.
+			mrMissing = false
+		}
 		reason := ""
 		if !superseded && mrMissing {
 			reason = PruneReasonMRMissing + ": MR " + RecordedMR(p) + " not found (closed and purged)"

@@ -162,7 +162,7 @@ var mqPreflightPruneCmd = &cobra.Command{
 			return err
 		}
 		b := mqResumeBeads(town, args[0])
-		res := asyncpreflight.Prune(filepath.Join(town, args[0]), time.Now(), mrStateFromBeads(b.Show))
+		res := asyncpreflight.PruneWithSourceCheck(filepath.Join(town, args[0]), time.Now(), mrStateFromBeads(b.Show), sourceReadableFromBeads(b.Show))
 		printPreflightPrune(cmd.OutOrStdout(), res)
 		return nil
 	},
@@ -185,6 +185,16 @@ func printPreflightPrune(out io.Writer, res asyncpreflight.PruneResult) {
 	}
 	for _, p := range res.Removed {
 		fmt.Fprintf(out, "removed\t%s\n", p)
+	}
+}
+
+// sourceReadableFromBeads is prune's positive control for a missing MR
+// (hq-plvxni review): the marker's source bead must read, from the same rig
+// client, right after the MR's not-found. Any error or mismatch is false.
+func sourceReadableFromBeads(show func(string) (*beads.Issue, error)) func(string) bool {
+	return func(id string) bool {
+		issue, err := show(id)
+		return err == nil && issue != nil && issue.ID == id
 	}
 }
 
