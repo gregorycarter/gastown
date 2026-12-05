@@ -97,8 +97,25 @@ func (h *hangHarness) deps(t *testing.T, attempts ...func(ctx context.Context, d
 	return deps
 }
 
-// hangs blocks with no output until the runner stops it.
-func hangs(t *testing.T) func(ctx context.Context, dir string, log io.Writer) int {
+// acquire writes the "acquired" lease sentinel the preflight reports once it
+// holds its heavy-work lease: the only thing that arms hang detection.
+func (h *hangHarness) acquire(t *testing.T) time.Time {
+	t.Helper()
+	at := h.clock.Now()
+	writeSentinel(t, h.r.path, LeaseSentinel{Phase: LeasePhaseAcquired, At: at.Format(time.RFC3339Nano)})
+	return at
+}
+
+// hangs acquires the lease, then blocks with no output until the runner stops it.
+func hangs(t *testing.T, h *hangHarness) func(ctx context.Context, dir string, log io.Writer) int {
+	return func(ctx context.Context, dir string, log io.Writer) int {
+		h.acquire(t)
+		return hangsQuietly(t)(ctx, dir, log)
+	}
+}
+
+// hangsQuietly blocks with no output until the runner stops it.
+func hangsQuietly(t *testing.T) func(ctx context.Context, dir string, log io.Writer) int {
 	return func(ctx context.Context, dir string, log io.Writer) int {
 		select {
 		case <-ctx.Done():
@@ -137,7 +154,7 @@ func flatCPU(int) map[int]time.Duration {
 
 func TestRunStopsAHungPreflightAndRerunsOnce(t *testing.T) {
 	h := newHangHarness(t, flatCPU)
-	if err := Run(context.Background(), h.r.path, h.deps(t, hangs(t), passes(h, t))); err != nil {
+	if err := Run(context.Background(), h.r.path, h.deps(t, hangs(t, h), passes(h, t))); err != nil {
 		t.Fatal(err)
 	}
 	m, _ := Load(h.r.path)
@@ -158,14 +175,14 @@ func TestRunStopsAHungPreflightAndRerunsOnce(t *testing.T) {
 		t.Fatalf("log does not record the hang:\n%s", log)
 	}
 	// ~15 one-minute samples of silence, not one.
-	if n := h.sampleCount(); n < 15 {
-		t.Fatalf("stopped after %d samples, before the 15-minute window", n)
+	if n := h.sampleCount(); n < int(DefaultHangWindow/time.Minute) {
+		t.Fatalf("stopped after %d samples, before the %s window", n, DefaultHangWindow)
 	}
 }
 
 func TestRunSecondHangLeavesFailedHung(t *testing.T) {
 	h := newHangHarness(t, flatCPU)
-	if err := Run(context.Background(), h.r.path, h.deps(t, hangs(t))); err != nil {
+	if err := Run(context.Background(), h.r.path, h.deps(t, hangs(t, h))); err != nil {
 		t.Fatal(err)
 	}
 	m, _ := Load(h.r.path)
@@ -200,6 +217,7 @@ func TestRunDoesNotStopAQuietCPUBurningPreflight(t *testing.T) {
 		return map[int]time.Duration{101: time.Duration(n) * 30 * time.Second}
 	})
 	quiet := func(ctx context.Context, dir string, log io.Writer) int {
+		h.acquire(t)
 		if !waitSamples(h, ctx, 45) { // 45 fake minutes, three windows
 			t.Error("a quiet CPU-burning preflight was stopped")
 			return -1
@@ -220,6 +238,7 @@ func TestRunDoesNotStopAPreflightWhoseLogGrows(t *testing.T) {
 	// No tree CPU (e.g. the work runs in a container) but the log keeps growing.
 	h := newHangHarness(t, flatCPU)
 	chatty := func(ctx context.Context, dir string, log io.Writer) int {
+		h.acquire(t)
 		for i := 0; i < 45; i++ {
 			fmt.Fprintf(log, "still working %d\n", i)
 			if !waitSamples(h, ctx, i+2) {
@@ -258,7 +277,7 @@ func TestHangWindowExcludesLeaseWait(t *testing.T) {
 		}
 		acquiredAt = h.clock.Now()
 		writeSentinel(t, h.r.path, LeaseSentinel{Phase: LeasePhaseAcquired, At: acquiredAt.Format(time.RFC3339Nano), QueueSeconds: 2400})
-		code := hangs(t)(ctx, dir, log)
+		code := hangsQuietly(t)(ctx, dir, log)
 		stoppedAt = h.clock.Now()
 		return code
 	}
@@ -368,3 +387,126 @@ func TestDescendantCPUSeesAChild(t *testing.T) {
 		t.Fatal("the root itself must not be counted")
 	}
 }
+
+// The kasb case (hq-n546dg review): the lease helper runs in a container and
+// no sentinel ever reaches the runner. A silent, idle lease wait of any length
+// must never be stopped: no sentinel, no hang detection.
+func TestRunWithoutSentinelIsNeverStoppedAsHung(t *testing.T) {
+	h := newHangHarness(t, flatCPU)
+	silent := func(ctx context.Context, dir string, log io.Writer) int {
+		for i := 0; i < 60; i++ { // 60 fake minutes, silent and idle
+			h.clock.Add(time.Minute)
+			time.Sleep(2 * time.Millisecond)
+			if ctx.Err() != nil {
+				t.Error("stopped without an acquired lease sentinel")
+				return -1
+			}
+		}
+		writePassReceipt(t, dir, h.r.path)
+		return 0
+	}
+	if err := Run(context.Background(), h.r.path, h.deps(t, silent)); err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := Load(h.r.path); m.Status != StatusPassed || len(h.argvs) != 1 {
+		t.Fatalf("got %s / %q after %d attempts", m.Status, m.Reason, len(h.argvs))
+	}
+	if n := h.sampleCount(); n != 0 {
+		t.Fatalf("sampled %d times without a sentinel", n)
+	}
+}
+
+// A second lease in the same run: "waiting" after "acquired" pauses detection
+// until the next "acquired".
+func TestSecondLeaseWaitPausesHangDetection(t *testing.T) {
+	h := newHangHarness(t, flatCPU)
+	twoLeases := func(ctx context.Context, dir string, log io.Writer) int {
+		h.acquire(t)
+		if !waitSamples(h, ctx, 5) { // five silent minutes under the first lease
+			t.Error("stopped under the first lease")
+			return -1
+		}
+		writeSentinel(t, h.r.path, LeaseSentinel{Phase: LeasePhaseWaiting})
+		time.Sleep(20 * time.Millisecond) // let the heartbeat see the new wait
+		before := h.sampleCount()
+		for i := 0; i < 60; i++ { // an hour queued for the second lease
+			h.clock.Add(time.Minute)
+			time.Sleep(2 * time.Millisecond)
+			if ctx.Err() != nil {
+				t.Error("stopped while queued for a second lease")
+				return -1
+			}
+		}
+		if n := h.sampleCount() - before; n > 1 {
+			t.Errorf("sampled %d times during the second wait", n)
+		}
+		h.acquire(t)
+		if !waitSamples(h, ctx, h.sampleCount()+3) {
+			t.Error("stopped right after the second acquisition: the wait was counted")
+			return -1
+		}
+		writePassReceipt(t, dir, h.r.path)
+		return 0
+	}
+	if err := Run(context.Background(), h.r.path, h.deps(t, twoLeases)); err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := Load(h.r.path); m.Status != StatusPassed || len(h.argvs) != 1 {
+		t.Fatalf("got %s / %q after %d attempts", m.Status, m.Reason, len(h.argvs))
+	}
+}
+
+// A host sleep (a gap of many sample intervals) is not silence: no hang on wake.
+func TestHangWatchSleepGapRestartsTheWindow(t *testing.T) {
+	h := newHangHarness(t, flatCPU)
+	sleeper := func(ctx context.Context, dir string, log io.Writer) int {
+		h.acquire(t)
+		if !waitSamples(h, ctx, 5) {
+			t.Error("stopped before the sleep")
+			return -1
+		}
+		h.clock.Add(2 * time.Hour) // the host slept
+		if !waitSamples(h, ctx, h.sampleCount()+3) {
+			t.Error("stopped on wake from a host sleep")
+			return -1
+		}
+		writePassReceipt(t, dir, h.r.path)
+		return 0
+	}
+	if err := Run(context.Background(), h.r.path, h.deps(t, sleeper)); err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := Load(h.r.path); m.Status != StatusPassed || len(h.argvs) != 1 {
+		t.Fatalf("got %s / %q after %d attempts", m.Status, m.Reason, len(h.argvs))
+	}
+
+	// The same at unit level.
+	w := newHangWatch(20*time.Minute, time.Minute)
+	t0 := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
+	still := func() (os.FileInfo, error) { return fixedInfo{}, nil }
+	flat := func() (map[int]time.Duration, error) { return map[int]time.Duration{1: time.Second}, nil }
+	for i := 0; i <= 5; i++ {
+		if w.observe(t0.Add(time.Duration(i)*time.Minute), still, flat) {
+			t.Fatal("hang before the window")
+		}
+	}
+	wake := t0.Add(3 * time.Hour)
+	if w.observe(wake, still, flat) {
+		t.Fatal("hang declared on wake from a 3 h gap")
+	}
+	// The window restarts at the wake: still silent 19 min later, hung at 20.
+	for i := 1; i < 20; i++ {
+		if w.observe(wake.Add(time.Duration(i)*time.Minute), still, flat) {
+			t.Fatalf("hang %d min after the wake, before the window", i)
+		}
+	}
+	if !w.observe(wake.Add(20*time.Minute), still, flat) {
+		t.Fatal("a real hang after the wake was never declared")
+	}
+}
+
+// fixedInfo is an unchanging log file.
+type fixedInfo struct{ os.FileInfo }
+
+func (fixedInfo) Size() int64        { return 42 }
+func (fixedInfo) ModTime() time.Time { return time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC) }

@@ -54,7 +54,11 @@ func TestAsyncPreflightHangWindowFromSettings(t *testing.T) {
 	for _, c := range []struct {
 		setting string
 		want    time.Duration
-	}{{"", 15 * time.Minute}, {"20m", 20 * time.Minute}, {"off", 0}, {"0", 0}, {"bogus", 15 * time.Minute}} {
+	}{
+		{"", 20 * time.Minute}, {"25m", 25 * time.Minute}, {"25M", 25 * time.Minute},
+		{"off", 0}, {"OFF", 0}, {"0", 0}, {"0s", 0}, {"-5m", 0},
+		{"garbage", 20 * time.Minute},
+	} {
 		stubLaunch(t, nil)
 		s := asyncSettings(true)
 		s.Delivery.AsyncPreflightHangWindow = c.setting
@@ -70,7 +74,24 @@ func TestAsyncPreflightHangWindowFromSettings(t *testing.T) {
 			t.Fatalf("setting %q: hang window %s, want %s", c.setting, m.HangWindow(), c.want)
 		}
 	}
-	if (&config.RigSettings{}).AsyncPreflightHangWindowOrDefault() != 15*time.Minute {
-		t.Fatal("default hang window is not 15m")
+	if (&config.RigSettings{}).AsyncPreflightHangWindowOrDefault() != 20*time.Minute {
+		t.Fatal("default hang window is not 20m")
+	}
+}
+
+func TestSourceReadableFromBeads(t *testing.T) {
+	ok := sourceReadableFromBeads(func(id string) (*beads.Issue, error) { return &beads.Issue{ID: id}, nil })
+	if !ok("kasb-46jq1") {
+		t.Fatal("a readable source was refused")
+	}
+	for _, show := range []func(string) (*beads.Issue, error){
+		func(string) (*beads.Issue, error) { return nil, beads.ErrNotFound }, // "database not found" maps here too
+		func(string) (*beads.Issue, error) { return nil, errors.New("connection refused") },
+		func(string) (*beads.Issue, error) { return nil, nil },
+		func(string) (*beads.Issue, error) { return &beads.Issue{ID: "other"}, nil },
+	} {
+		if sourceReadableFromBeads(show)("kasb-46jq1") {
+			t.Fatal("an unreadable source counted as readable")
+		}
 	}
 }

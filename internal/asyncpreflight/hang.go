@@ -16,10 +16,12 @@ import (
 // environmental (failed_hung, never a test failure) and reruns it once on the
 // same head. A second hang leaves the marker failed_hung for the patrol.
 //
-// The window starts at heavy-work lease acquisition (the lease sentinel,
-// kasb-9oupz.70): time spent queued for a lease never counts. A quiet run that
-// burns CPU (a long test) is never stopped, and a sample that cannot be taken
-// counts as progress, so a hang is only ever declared on positive evidence.
+// Detection is armed only when the attempt's lease sentinel (kasb-9oupz.70)
+// reports "acquired"; without a sentinel there is none, and a later "waiting"
+// pauses it, so time queued for a lease never counts. A quiet run that burns
+// CPU (a long test) is never stopped, a sample that cannot be taken counts as
+// progress, and a sampling gap (host sleep) restarts the window, so a hang is
+// only ever declared on positive evidence.
 
 // ReceiptHung is the receipt status recorded when a preflight was stopped as
 // hung. It is environmental, never a test failure.
@@ -29,8 +31,14 @@ const ReceiptHung = "failed_hung"
 const StopReasonHung = "hung"
 
 // DefaultHangWindow is how long a run may show neither log growth nor CPU in
-// its process tree before it is stopped as hung.
-const DefaultHangWindow = 15 * time.Minute
+// its process tree before it is stopped as hung. Above pytest-timeout (900 s)
+// with margin, so a single timed-out test reports itself first.
+const DefaultHangWindow = 20 * time.Minute
+
+// hangGapFactor: a gap of more than this many sample intervals since the last
+// sample (host sleep, a stalled heartbeat) restarts the window instead of
+// counting the gap as silence.
+const hangGapFactor = 3
 
 // HangSampleInterval is how often the runner samples the log and tree CPU.
 const HangSampleInterval = 60 * time.Second
@@ -90,6 +98,12 @@ func (h *hangWatch) observe(now time.Time, statLog func() (os.FileInfo, error), 
 	}
 	if now.Sub(h.lastSample) < h.every {
 		return false
+	}
+	if now.Sub(h.lastSample) > hangGapFactor*h.every {
+		// The host slept or the heartbeat stalled: the gap is not evidence of
+		// silence. Take a fresh baseline.
+		h.reset()
+		return h.observe(now, statLog, treeCPU)
 	}
 	h.lastSample = now
 	logMoved := h.sampleLog(statLog)

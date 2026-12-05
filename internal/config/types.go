@@ -812,29 +812,40 @@ type DeliveryConfig struct {
 	// log growth nor CPU in its process tree, measured from heavy-work lease
 	// acquisition, before the runner stops it as hung, records failed_hung
 	// (environmental, never a test failure) and reruns it once on the same
-	// head. A Go duration ("15m"); "off" or "0" turns hang detection off.
-	// Default 15m (hq-n546dg).
+	// head. A Go duration ("20m"); "off" or any duration <= 0 ("0", "0s")
+	// turns hang detection off; an invalid value warns and uses the default.
+	// Detection only runs once the preflight reports its heavy-work lease
+	// acquired (lease sentinel). Default 20m (hq-n546dg).
 	AsyncPreflightHangWindow string `json:"async_preflight_hang_window,omitempty"`
 }
 
 // DefaultAsyncPreflightHangWindow is used when AsyncPreflightHangWindow is empty or invalid.
-const DefaultAsyncPreflightHangWindow = 15 * time.Minute
+const DefaultAsyncPreflightHangWindow = 20 * time.Minute
 
 // AsyncPreflightHangWindowOrDefault returns the configured hang window; a
-// negative value means hang detection is off.
+// negative value means hang detection is off. The value is case-insensitive:
+// "off" or any duration <= 0 ("0", "0s", "-5m") turns it off; an invalid
+// value logs a warning and uses the default (hq-n546dg review).
 func (s *RigSettings) AsyncPreflightHangWindowOrDefault() time.Duration {
-	if s != nil && s.Delivery != nil {
-		switch v := strings.TrimSpace(s.Delivery.AsyncPreflightHangWindow); v {
-		case "":
-		case "off", "0":
-			return -1
-		default:
-			if d, err := time.ParseDuration(v); err == nil && d > 0 {
-				return d
-			}
-		}
+	if s == nil || s.Delivery == nil {
+		return DefaultAsyncPreflightHangWindow
 	}
-	return DefaultAsyncPreflightHangWindow
+	v := strings.ToLower(strings.TrimSpace(s.Delivery.AsyncPreflightHangWindow))
+	switch v {
+	case "":
+		return DefaultAsyncPreflightHangWindow
+	case "off", "0":
+		return -1
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: delivery.async_preflight_hang_window %q is not a duration or \"off\"; using the default %s\n", s.Delivery.AsyncPreflightHangWindow, DefaultAsyncPreflightHangWindow)
+		return DefaultAsyncPreflightHangWindow
+	}
+	if d <= 0 {
+		return -1
+	}
+	return d
 }
 
 // DefaultAsyncPreflightTimeout is used when AsyncPreflightTimeout is empty or invalid.

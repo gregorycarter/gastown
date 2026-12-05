@@ -63,7 +63,8 @@ type RunDeps struct {
 	Signals func() (context.Context, context.CancelFunc)
 	// TreeCPU samples the accumulated CPU of every process below rootPid (the
 	// runner) for hang detection (default DescendantCPU). Nil turns hang
-	// detection off (hq-n546dg).
+	// detection off (hq-n546dg). Detection also needs the preflight's lease
+	// sentinel to report "acquired" in the current attempt.
 	TreeCPU func(rootPid int) (map[int]time.Duration, error)
 	// HangWindow overrides the marker's hang window (tests); negative turns
 	// hang detection off.
@@ -397,14 +398,39 @@ func Run(ctx context.Context, markerPath string, deps RunDeps) error {
 			if hangWindow > 0 {
 				hang = newHangWatch(hangWindow, hangSample)
 			}
+			// hq-n546dg review: the hang watch is armed only by THIS attempt's
+			// sentinel reporting "acquired" (Run and rerunnable delete any older
+			// sentinel). No sentinel, no hang detection: a lease wait reported by
+			// nobody looks exactly like a hang. A later "waiting" (a second lease
+			// in the same run) disarms it until the next "acquired".
+			hangArmed, armedAt := false, ""
 			for {
 				select {
 				case <-stop:
 					return
 				case <-t.C:
 					save(func(m *Marker) { m.HeartbeatAt = stamp() })
+					sentinel, serr := ReadLeaseSentinel(markerPath)
+					if serr != nil {
+						sentinel = nil
+					}
+					if hang != nil && sentinel != nil {
+						switch sentinel.Phase {
+						case LeasePhaseAcquired:
+							if !hangArmed || sentinel.At != armedAt {
+								hangArmed, armedAt = true, sentinel.At
+								hang.reset() // the window starts at (re)acquisition
+							}
+						case LeasePhaseWaiting:
+							if hangArmed {
+								hangArmed = false
+								hang.reset()
+								fmt.Fprintf(logFile, "%s preflight is waiting for a heavy-work lease again; hang detection paused until it is acquired (hq-n546dg)\n", stamp())
+							}
+						}
+					}
 					if leaseAt.IsZero() {
-						if s, err := ReadLeaseSentinel(markerPath); err == nil && s != nil {
+						if s := sentinel; s != nil {
 							switch s.Phase {
 							case LeasePhaseAcquired:
 								if at, perr := time.Parse(time.RFC3339Nano, s.At); perr == nil {
@@ -415,9 +441,6 @@ func Run(ctx context.Context, markerPath string, deps RunDeps) error {
 								acquired := leaseAt.UTC().Format(time.RFC3339Nano)
 								save(func(m *Marker) { m.LeaseAcquiredAt, m.LeaseWaiting = acquired, false })
 								fmt.Fprintf(logFile, "%s heavy-work lease acquired after %.0fs; the %s run timeout starts now (kasb-9oupz.70)\n", stamp(), s.QueueSeconds, timeout)
-								if hang != nil {
-									hang.reset() // the hang window starts at acquisition (hq-n546dg)
-								}
 							case LeasePhaseWaiting:
 								if !waiting {
 									waiting = true
@@ -466,12 +489,7 @@ func Run(ctx context.Context, markerPath string, deps RunDeps) error {
 						cancelExec(errors.New(why))
 						return
 					}
-					if hang == nil {
-						continue
-					}
-					if leaseAt.IsZero() && waiting {
-						// Queued for a heavy-work lease: never counts (kasb-9oupz.70).
-						hang.reset()
+					if hang == nil || !hangArmed {
 						continue
 					}
 					if hang.observe(now,
@@ -526,7 +544,9 @@ func Run(ctx context.Context, markerPath string, deps RunDeps) error {
 			// hq-n546dg: a hang is environmental, never a test failure. Rerun once
 			// on the same head; a second hang (or a hang after the one rerun was
 			// spent) stays failed_hung for the patrol.
-			reason := fmt.Sprintf("preflight hung: no log output and no CPU in its process tree for %s (measured from lease acquisition) and was stopped; environmental, not a test failure (%s; hq-n546dg)", hangWindow, pressure())
+			// The watch is armed only by an "acquired" sentinel, so the window is
+			// always measured from lease acquisition.
+			reason := fmt.Sprintf("preflight hung: no log output and no CPU in its process tree for %s after it acquired its heavy-work lease, and was stopped; environmental, not a test failure (%s; hq-n546dg)", hangWindow, pressure())
 			if attempt == 1 && rerunnable(reason) {
 				_ = os.Remove(StopRequestPath(markerPath)) // the stop belonged to the hung attempt
 				continue
