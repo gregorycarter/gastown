@@ -1929,12 +1929,6 @@ func detectZombieLiveSession(bd *BdCli, workDir, townRoot, rigName, polecatName,
 	return ZombieResult{}, false
 }
 
-// stuckInDoneRestartVeto returns why a polecat whose done-intent label is
-// older than the stuck timeout must not be restarted as stuck-in-done: an
-// async preflight still runs in its sandbox (or cannot be ruled out), or its
-// MR is still open or blocked while its agent is alive, so the worker has
-// resumed (or is repairing) the work rather than hanging in gt done
-// (kasb-84hoc). Empty means the restart may proceed.
 // doneIntentPredatesSession reports whether a done-intent was written before the
 // live session was created (kasb-b704h). Both are whole Unix seconds; a label
 // from the session's first second counts as the session's own.
@@ -1942,6 +1936,12 @@ func doneIntentPredatesSession(intent *DoneIntent, sessionCreated time.Time) boo
 	return intent != nil && !sessionCreated.IsZero() && intent.Timestamp.Before(sessionCreated)
 }
 
+// stuckInDoneRestartVeto returns why a polecat whose done-intent label is
+// older than the stuck timeout must not be restarted as stuck-in-done: an
+// async preflight still runs in its sandbox (or cannot be ruled out), or its
+// MR is still open or blocked while its agent is alive, so the worker has
+// resumed (or is repairing) the work rather than hanging in gt done
+// (kasb-84hoc). Empty means the restart may proceed.
 func stuckInDoneRestartVeto(pendingMR, agentAlive bool, preflight string) string {
 	if preflight != "" {
 		return preflight
@@ -3401,9 +3401,13 @@ type DoneIntent struct {
 	Timestamp time.Time
 }
 
-// extractDoneIntent parses a done-intent:<type>:<unix-ts> label from a label list.
-// Returns nil if no done-intent label is found or if the label is malformed.
+// extractDoneIntent parses the done-intent:<type>:<unix-ts> labels in a label
+// list and returns the NEWEST. setDoneIntentLabel adds a label on every gt done
+// without removing older ones, so after a restart, resume or handoff the
+// oldest label would hide a new hung gt done (or, with the session-start rule,
+// suppress it). Malformed labels are ignored; nil means no valid label.
 func extractDoneIntent(labels []string) *DoneIntent {
+	var newest *DoneIntent
 	for _, label := range labels {
 		if !strings.HasPrefix(label, "done-intent:") {
 			continue
@@ -3411,18 +3415,17 @@ func extractDoneIntent(labels []string) *DoneIntent {
 		// Format: done-intent:<type>:<unix-ts>
 		parts := strings.SplitN(label, ":", 3)
 		if len(parts) != 3 {
-			return nil // Malformed
+			continue // Malformed
 		}
 		ts, err := strconv.ParseInt(parts[2], 10, 64)
 		if err != nil {
-			return nil // Malformed timestamp
+			continue // Malformed timestamp
 		}
-		return &DoneIntent{
-			ExitType:  parts[1],
-			Timestamp: time.Unix(ts, 0),
+		if newest == nil || ts > newest.Timestamp.Unix() {
+			newest = &DoneIntent{ExitType: parts[1], Timestamp: time.Unix(ts, 0)}
 		}
 	}
-	return nil
+	return newest
 }
 
 // getAgentBeadLabels reads the labels from an agent bead.

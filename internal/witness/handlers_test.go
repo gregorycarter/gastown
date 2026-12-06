@@ -2841,6 +2841,28 @@ func TestStuckInDoneRestartVeto(t *testing.T) {
 	}
 }
 
+// kasb-b704h review: gt done adds a done-intent each time without removing the
+// old ones. The newest must win, or a stale label from before a restart hides
+// a new hung gt done.
+func TestExtractDoneIntentUsesNewestLabel(t *testing.T) {
+	intent := extractDoneIntent([]string{
+		"done-intent:COMPLETED:1764900000",
+		"gt:agent",
+		"done-intent:COMPLETED:notanumber",
+		"done-intent:DEFERRED:1764960000",
+		"done-intent:ESCALATED:1764930000",
+	})
+	if intent == nil || intent.ExitType != "DEFERRED" || intent.Timestamp.Unix() != 1764960000 {
+		t.Fatalf("extractDoneIntent = %+v, want the newest (DEFERRED at 1764960000)", intent)
+	}
+	// With the session-start rule: an old label from before the restart and a
+	// new one written by this session; the new one is still detected.
+	created := time.Unix(1764950000, 0)
+	if doneIntentPredatesSession(intent, created) {
+		t.Fatal("the current session's done-intent was treated as stale")
+	}
+}
+
 // kasb-b704h: a done-intent left by an earlier life of the name (or by the run
 // before a restart) is older than the live session and must not mark it stuck.
 func TestDoneIntentPredatesSession(t *testing.T) {
