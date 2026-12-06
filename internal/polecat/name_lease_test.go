@@ -3,6 +3,7 @@ package polecat
 import (
 	"bufio"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -96,7 +97,7 @@ func TestStartUsesDispatchLease(t *testing.T) {
 	installRecordingTmux(t)
 	rigPath := filepath.Join(t.TempDir(), "testrig")
 	mgr := &Manager{rig: &rig.Rig{Name: "testrig", Path: rigPath}}
-	lease, err := mgr.leasePolecat("absent")
+	lease, err := mgr.leasePolecat("absent", "dispatch")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +131,7 @@ func TestHelperHoldPolecatLease(t *testing.T) {
 		t.Skip("helper process only")
 	}
 	mgr := &Manager{rig: &rig.Rig{Name: "testrig", Path: rigPath}}
-	lease, err := mgr.leasePolecat(os.Getenv("GT_TEST_LEASE_NAME"))
+	lease, err := mgr.leasePolecat(os.Getenv("GT_TEST_LEASE_NAME"), "dispatch")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,4 +220,53 @@ func TestNameLeaseBlocksInProcessLifecycleOps(t *testing.T) {
 		t.Fatalf("lock still held after Release (locked=%v err=%v)", locked, err)
 	}
 	_ = probe.Unlock()
+}
+
+// hq-mbtpd3 review: a lifecycle wait behind a dispatch lease (nuke, session
+// restart, gt up, witness) is bounded and says who it is waiting for.
+func TestLifecycleLockWaitIsBoundedAndNamesHolder(t *testing.T) {
+	rigPath := filepath.Join(t.TempDir(), "testrig")
+	helper := exec.Command(os.Args[0], "-test.run=^TestHelperHoldPolecatLease$")
+	helper.Env = append(os.Environ(), "GT_TEST_LEASE_RIG="+rigPath, "GT_TEST_LEASE_NAME=synth")
+	stdin, err := helper.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := helper.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := helper.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stdin.Close(); _ = helper.Wait() }()
+	if line, err := bufio.NewReader(stdout).ReadString('\n'); err != nil || strings.TrimSpace(line) != "LEASED" {
+		t.Fatalf("helper did not take the lease: %q %v", line, err)
+	}
+
+	prevWait, prevOut := polecatLockWait, polecatLockWaitOutput
+	t.Cleanup(func() { polecatLockWait, polecatLockWaitOutput = prevWait, prevOut })
+	var out strings.Builder
+	polecatLockWait, polecatLockWaitOutput = 600*time.Millisecond, &out
+
+	mgr := &Manager{rig: &rig.Rig{Name: "testrig", Path: rigPath}}
+	start := time.Now()
+	_, err = mgr.lockPolecat("synth")
+	if !errors.Is(err, ErrPolecatLockTimeout) {
+		t.Fatalf("lockPolecat while a dispatch holds the lease = %v, want ErrPolecatLockTimeout", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("bounded wait took %s", elapsed)
+	}
+	want := fmt.Sprintf("waiting for dispatch lease on synth (pid %d dispatch)", helper.Process.Pid)
+	if !strings.Contains(out.String(), want) || !strings.Contains(err.Error(), fmt.Sprintf("pid %d", helper.Process.Pid)) {
+		t.Fatalf("wait message %q / error %v; want %q and the holder pid", out.String(), err, want)
+	}
+	// Session start (gt session restart, gt up, witness restart) uses the same bound.
+	if err := os.MkdirAll(filepath.Join(rigPath, "polecats", "synth"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewSessionManager(tmux.NewTmux(), mgr.rig).Start("synth", SessionStartOptions{}); !errors.Is(err, ErrPolecatLockTimeout) {
+		t.Fatalf("Start behind a dispatch lease = %v, want ErrPolecatLockTimeout", err)
+	}
 }

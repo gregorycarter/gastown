@@ -217,6 +217,14 @@ func (m *Manager) GetNamePool() *NamePool {
 // filesystem operations (Add, Remove, RepairWorktree).
 // Caller must defer fl.Unlock().
 func (m *Manager) lockPolecat(name string) (*flock.Flock, error) {
+	return m.lockPolecatFor(name, "lifecycle")
+}
+
+// lockPolecatFor takes the lock for op ("dispatch", "nuke", "lifecycle"). The
+// wait is bounded (hq-mbtpd3 review): a dispatch now holds the lock until its
+// session starts, so nuke, session restart, gt up and the witness would
+// otherwise wait silently for a whole dispatch, with no bound on a slow Dolt.
+func (m *Manager) lockPolecatFor(name, op string) (*flock.Flock, error) {
 	lockDir := filepath.Join(m.rig.Path, ".runtime", "locks")
 	if err := os.MkdirAll(lockDir, 0755); err != nil {
 		return nil, fmt.Errorf("creating lock dir: %w", err)
@@ -228,10 +236,30 @@ func (m *Manager) lockPolecat(name string) (*flock.Flock, error) {
 	}
 	lockPath := polecatLockPath(m.rig.Path, name)
 	fl := flock.New(lockPath)
-	if err := fl.Lock(); err != nil {
-		return nil, fmt.Errorf("acquiring polecat lock for %s: %w", name, err)
+	deadline := time.Now().Add(polecatLockWait)
+	waited := false
+	for {
+		locked, err := fl.TryLock()
+		if err != nil {
+			return nil, fmt.Errorf("acquiring polecat lock for %s: %w", name, err)
+		}
+		if locked {
+			writePolecatLockHolder(lockPath, op)
+			if waited {
+				_, _ = fmt.Fprintf(polecatLockWaitOutput, "acquired lifecycle lock on %s\n", name)
+			}
+			return fl, nil
+		}
+		holder := readPolecatLockHolder(lockPath)
+		if !waited {
+			_, _ = fmt.Fprintf(polecatLockWaitOutput, "waiting for %s on %s (%s), up to %s\n", polecatLockWaitWhat(holder), name, holder, polecatLockWait)
+			waited = true
+		}
+		if !time.Now().Before(deadline) {
+			return nil, fmt.Errorf("%w: %s is still locked by %s after %s; retry when that %s finishes", ErrPolecatLockTimeout, name, holder, polecatLockWait, polecatLockWaitWhat(holder))
+		}
+		time.Sleep(polecatLockPoll)
 	}
-	return fl, nil
 }
 
 // lockPool acquires an exclusive file lock for name pool operations.
@@ -698,7 +726,7 @@ func (m *Manager) AllocateAndAddLeased(opts AddOptions) (string, *Polecat, *Name
 	}
 
 	// Acquire per-polecat lock while still holding pool lock
-	lease, err := m.leasePolecat(name)
+	lease, err := m.leasePolecat(name, "dispatch")
 	if err != nil {
 		_ = poolLock.Unlock()
 		return "", nil, nil, err
@@ -1438,7 +1466,7 @@ func (m *Manager) RemoveSkeleton(name string) (retErr error) {
 // it across both steps keeps a dispatch from starting a session in between
 // (hq-mbtpd3). Use the *WithLease removal methods while it is held.
 func (m *Manager) LeaseLifecycle(name string) (*NameLease, error) {
-	return m.leasePolecat(name)
+	return m.leasePolecat(name, "nuke")
 }
 
 // RemoveWithLease is RemoveWithOptions for a caller holding the name's lease.
@@ -1891,7 +1919,7 @@ func (m *Manager) ReuseIdlePolecat(name string, opts AddOptions) (*Polecat, erro
 // The caller must Release it.
 func (m *Manager) ReuseIdlePolecatLeased(name string, opts AddOptions) (*Polecat, *NameLease, error) {
 	// Acquire per-polecat file lock to prevent concurrent reuse/remove races
-	lease, err := m.leasePolecat(name)
+	lease, err := m.leasePolecat(name, "dispatch")
 	if err != nil {
 		return nil, nil, err
 	}

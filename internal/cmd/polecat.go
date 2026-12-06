@@ -2154,6 +2154,38 @@ func dryRunNukeSummary(total, blocked int) string {
 // 3. Delete git branch
 // 4. Close agent bead
 // This is the canonical cleanup path used by both `polecat nuke` and `polecat stale --cleanup`.
+// nukeDispatchedDuringWait compares the polecat before nuke waited for its
+// lease with the polecat after: new hooked work, a new branch, or a switch to
+// working means a dispatch reused the name in the meantime.
+func nukeDispatchedDuringWait(before, after *polecat.Polecat) string {
+	if after == nil {
+		return ""
+	}
+	var prevIssue, prevBranch string
+	var prevState polecat.State
+	if before != nil {
+		prevIssue, prevBranch, prevState = before.Issue, before.Branch, before.State
+	}
+	switch {
+	case after.Issue != "" && after.Issue != prevIssue:
+		return "new hooked bead " + after.Issue
+	case after.Branch != "" && prevBranch != "" && after.Branch != prevBranch:
+		return "new branch " + after.Branch
+	case after.State == polecat.StateWorking && prevState != polecat.StateWorking:
+		return "agent now working"
+	}
+	return ""
+}
+
+// removeUnderLease runs the worktree removal, then releases the nuke's lease
+// at once: branch deletion and the ephemeral purge do not need it, and a
+// dispatch allocating in this rig waits on it while holding the rig's pool
+// lock (hq-mbtpd3 review).
+func removeUnderLease(lease *polecat.NameLease, remove func() error) error {
+	defer lease.Release()
+	return remove()
+}
+
 func nukePolecatFull(polecatName, rigName string, mgr *polecat.Manager, r *rig.Rig) error {
 	return nukePolecatFullWithOptions(polecatName, rigName, mgr, r, nukePolecatOptions{PurgeClosedEphemerals: true})
 }
@@ -2171,11 +2203,20 @@ func nukePolecatFullWithOptions(polecatName, rigName string, mgr *polecat.Manage
 	// hq-mbtpd3: hold the polecat's lifecycle lock from the session kill through
 	// worktree removal, so a dispatch cannot reuse the name and start a session
 	// in between (or wait and then start one in the removed worktree).
+	before, _ := mgr.Get(polecatName)
 	lease, err := mgr.LeaseLifecycle(polecatName)
 	if err != nil {
 		return fmt.Errorf("locking %s/%s for nuke: %w", rigName, polecatName, err)
 	}
 	defer lease.Release()
+	// The safety checks above ran before the wait. If a dispatch handed the
+	// name new work while nuke waited for its lease, do not nuke that work.
+	if !opts.Force {
+		after, _ := mgr.Get(polecatName)
+		if reason := nukeDispatchedDuringWait(before, after); reason != "" {
+			return fmt.Errorf("refusing to nuke %s/%s: it was dispatched while nuke waited (%s); use --force to override", rigName, polecatName, reason)
+		}
+	}
 
 	t := tmux.NewTmux()
 
@@ -2257,14 +2298,24 @@ func nukePolecatFullWithOptions(polecatName, rigName string, mgr *polecat.Manage
 	}
 
 	// Step 3: Delete worktree (nuclear=true to bypass safety checks for stale polecats)
-	removeFn := func() error { return mgr.RemoveWithLease(lease, opts.Force, true, false) }
-	if skeleton {
-		removeFn = func() error { return mgr.RemoveSkeletonWithLease(lease) }
-	}
-	if err := removeFn(); err != nil {
+	removeFn := func() error {
+		var err error
+		if skeleton {
+			err = mgr.RemoveSkeletonWithLease(lease)
+		} else {
+			err = mgr.RemoveWithLease(lease, opts.Force, true, false)
+		}
 		if errors.Is(err, polecat.ErrPolecatNotFound) {
+			// Still under the lease: after it is released a dispatch may
+			// reuse the name, and this reset would clear its new hook.
 			fmt.Printf("  %s worktree already gone\n", style.Dim.Render("○"))
 			resetPolecatAgentBeadForReuse(r, rigName, polecatName)
+		}
+		return err
+	}
+	if err := removeUnderLease(lease, removeFn); err != nil {
+		if errors.Is(err, polecat.ErrPolecatNotFound) {
+			// Reported and reset above.
 		} else {
 			return fmt.Errorf("worktree removal failed: %w", err)
 		}

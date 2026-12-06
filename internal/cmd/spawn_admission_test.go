@@ -124,3 +124,54 @@ func TestSpawnNameLeaseReleasedWithAdmissionAndBeforeCleanup(t *testing.T) {
 		again.Release()
 	}
 }
+
+// hq-mbtpd3 review: nuke's safety checks ran before it waited for the lease;
+// a dispatch that reused the name meanwhile must not be nuked without --force.
+func TestNukeDispatchedDuringWait(t *testing.T) {
+	idle := &polecat.Polecat{Name: "synth", State: polecat.StateIdle, Branch: "polecat/synth/kasb-old+a"}
+	cases := []struct {
+		name          string
+		before, after *polecat.Polecat
+		refuse        bool
+	}{
+		{"unchanged idle", idle, idle, false},
+		{"unchanged working", &polecat.Polecat{State: polecat.StateWorking, Issue: "kasb-a", Branch: "b1"}, &polecat.Polecat{State: polecat.StateWorking, Issue: "kasb-a", Branch: "b1"}, false},
+		{"gone after wait", idle, nil, false},
+		{"new hooked bead", idle, &polecat.Polecat{State: polecat.StateWorking, Issue: "kasb-vdjrp", Branch: "polecat/synth/kasb-vdjrp+b"}, true},
+		{"new branch only", idle, &polecat.Polecat{State: polecat.StateIdle, Branch: "polecat/synth/kasb-vdjrp+b"}, true},
+		{"now working", idle, &polecat.Polecat{State: polecat.StateWorking, Branch: idle.Branch}, true},
+		{"allocated while waiting", nil, &polecat.Polecat{State: polecat.StateWorking, Issue: "kasb-vdjrp"}, true},
+	}
+	for _, tc := range cases {
+		if got := nukeDispatchedDuringWait(tc.before, tc.after); (got != "") != tc.refuse {
+			t.Errorf("%s: reason=%q, want refuse=%v", tc.name, got, tc.refuse)
+		}
+	}
+}
+
+// hq-mbtpd3 review: nuke releases its lease as soon as the worktree is
+// removed (or removal fails), not after branch delete and the ephemeral purge.
+func TestRemoveUnderLeaseReleasesRightAfterRemoval(t *testing.T) {
+	rigPath := filepath.Join(t.TempDir(), "hisn")
+	mgr := polecat.NewManager(&rig.Rig{Name: "hisn", Path: rigPath}, git.NewGit(rigPath), nil)
+	for _, removeErr := range []error{nil, errors.New("removal failed")} {
+		lease, err := mgr.LeaseLifecycle("synth")
+		if err != nil {
+			t.Fatal(err)
+		}
+		heldDuringRemove := false
+		got := removeUnderLease(lease, func() error {
+			_, err := mgr.LeaseLifecycle("synth")
+			heldDuringRemove = errors.Is(err, polecat.ErrPolecatLeased)
+			return removeErr
+		})
+		if got != removeErr || !heldDuringRemove {
+			t.Fatalf("removeUnderLease err=%v held=%v", got, heldDuringRemove)
+		}
+		again, err := mgr.LeaseLifecycle("synth")
+		if err != nil {
+			t.Fatalf("lease still held after removal (removeErr=%v): %v", removeErr, err)
+		}
+		again.Release()
+	}
+}

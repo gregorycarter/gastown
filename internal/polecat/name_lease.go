@@ -3,8 +3,12 @@ package polecat
 import (
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/gofrs/flock"
 )
@@ -13,6 +17,39 @@ import (
 // dispatch that has not started its session yet. Taking the same flock again
 // from this process would block forever, so lifecycle operations fail closed.
 var ErrPolecatLeased = errors.New("polecat is being dispatched by this process")
+
+// ErrPolecatLockTimeout: another process held the polecat's lifecycle lock
+// (usually a dispatch that has not started its session yet) for longer than
+// polecatLockWait.
+var ErrPolecatLockTimeout = errors.New("timed out waiting for polecat lifecycle lock")
+
+// polecatLockWait bounds every wait for a polecat lifecycle lock; tests shorten it.
+var (
+	polecatLockWait                 = 2 * time.Minute
+	polecatLockPoll                 = 250 * time.Millisecond
+	polecatLockWaitOutput io.Writer = os.Stderr
+)
+
+// writePolecatLockHolder records who holds the lock, for waiters' messages.
+// Advisory only: the flock is the lock.
+func writePolecatLockHolder(lockPath, op string) {
+	_ = os.WriteFile(lockPath, []byte(fmt.Sprintf("pid %d %s\n", os.Getpid(), op)), 0644)
+}
+
+func readPolecatLockHolder(lockPath string) string {
+	data, err := os.ReadFile(lockPath)
+	if holder := strings.TrimSpace(string(data)); err == nil && holder != "" {
+		return holder
+	}
+	return "pid unknown"
+}
+
+func polecatLockWaitWhat(holder string) string {
+	if strings.HasSuffix(holder, " dispatch") {
+		return "dispatch lease"
+	}
+	return "lifecycle lock"
+}
 
 // ErrWorktreeUnavailable: the polecat worktree is missing or is not its own git
 // worktree, so an agent started there would run git against an enclosing repo.
@@ -38,9 +75,9 @@ func polecatLockPath(rigPath, name string) string {
 	return filepath.Join(rigPath, ".runtime", "locks", fmt.Sprintf("polecat-%s.lock", name))
 }
 
-// leasePolecat takes the polecat's lifecycle lock and keeps it for the caller.
-func (m *Manager) leasePolecat(name string) (*NameLease, error) {
-	fl, err := m.lockPolecat(name)
+// leasePolecat takes the polecat's lifecycle lock for op and keeps it for the caller.
+func (m *Manager) leasePolecat(name, op string) (*NameLease, error) {
+	fl, err := m.lockPolecatFor(name, op)
 	if err != nil {
 		return nil, err
 	}
