@@ -1236,8 +1236,35 @@ func (m *DoltServerManager) countDataDirDatabases() int {
 	return count
 }
 
-// checkBackupFreshness checks if Dolt backups are fresh. Returns warnings for any configured
-// backup database that hasn't been synced in over 2 hours. Non-fatal: failures return nil.
+// liveDataDirDatabases returns the set of database directories in the Dolt data
+// directory, or nil when it cannot be read (callers then check every backup).
+func (m *DoltServerManager) liveDataDirDatabases() map[string]bool {
+	if m.config == nil || m.config.DataDir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(m.config.DataDir)
+	if err != nil {
+		return nil
+	}
+	live := make(map[string]bool)
+	for _, e := range entries {
+		if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+			live[e.Name()] = true
+		}
+	}
+	return live
+}
+
+// checkBackupFreshness checks if Dolt backups are fresh. Returns warnings for any
+// backup of a live database that hasn't been synced in over 2 hours. Non-fatal:
+// failures return nil.
+//
+// A backup's age is the newer of its directory mtime and the dolt_backup patrol's
+// recorded last successful sync (.runtime/dolt-backup-state.json). `dolt backup
+// sync` of a database with no new commits writes nothing, so the directory mtime
+// alone reports an idle but fully synced database as stale (hq-d3i: bridge_town_core
+// idle for 35 h). Backups of databases the server no longer has (a removed rig)
+// are archives, not stale backups, and are skipped.
 func (m *DoltServerManager) checkBackupFreshness() []string {
 	backupDir := filepath.Join(m.townRoot, ".dolt-backup")
 	info, err := os.Stat(backupDir)
@@ -1250,6 +1277,9 @@ func (m *DoltServerManager) checkBackupFreshness() []string {
 		return nil
 	}
 
+	live := m.liveDataDirDatabases()
+	state, _ := readDoltBackupState(filepath.Join(m.townRoot, ".runtime", "dolt-backup-state.json"))
+
 	const staleThreshold = 2 * time.Hour
 	now := time.Now()
 	var warnings []string
@@ -1257,11 +1287,18 @@ func (m *DoltServerManager) checkBackupFreshness() []string {
 		if !entry.IsDir() {
 			continue
 		}
+		if live != nil && !live[entry.Name()] {
+			continue // database removed from the server; its backup is an archive
+		}
 		dbInfo, err := entry.Info()
 		if err != nil {
 			continue
 		}
-		age := now.Sub(dbInfo.ModTime())
+		last := dbInfo.ModTime()
+		if s, ok := state[entry.Name()]; ok && s.LastSuccess.After(last) {
+			last = s.LastSuccess
+		}
+		age := now.Sub(last)
 		if age > staleThreshold {
 			warnings = append(warnings, fmt.Sprintf("Dolt backup %q is %.0f minutes old (threshold %.0fm) — backup patrol may be stalled",
 				entry.Name(), age.Minutes(), staleThreshold.Minutes()))
