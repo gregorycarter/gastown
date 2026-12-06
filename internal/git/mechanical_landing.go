@@ -40,9 +40,6 @@ func (g *Git) MechanicalLandingReceipt(remote, branch, submitted, landed string,
 		if len(value) != 40 || !isHexString(value) {
 			return fail("%s must be an immutable full commit SHA", name)
 		}
-		if _, err := g.run("rev-parse", "--verify", value+"^{commit}"); err != nil {
-			return fail("%s commit unavailable: %w", name, err)
-		}
 	}
 	if len(rw.Paths) == 0 && len(rw.Renames) == 0 {
 		return fail("empty mechanical rewrite record")
@@ -52,12 +49,20 @@ func (g *Git) MechanicalLandingReceipt(remote, branch, submitted, landed string,
 			return fail("invalid rename %q -> %q", pair[0], pair[1])
 		}
 	}
+	// Fetch the push target BEFORE checking that the commits are available:
+	// the landed commit was just pushed from the lander's own clone, so this
+	// repository usually does not have it yet (kasb-9fux3, 6 Dec 2026).
 	if _, err := g.runWithTimeout(60*time.Second, "fetch", "--no-tags", g.pushTarget(remote), "refs/heads/"+branch); err != nil {
 		return fail("cannot fetch push target: %w", err)
 	}
 	target, err := g.run("rev-parse", "--verify", "FETCH_HEAD^{commit}")
 	if err != nil || len(target) != 40 || !isHexString(target) {
 		return fail("cannot resolve fetched target: %v", err)
+	}
+	for _, c := range [][2]string{{"submitted", submitted}, {"landed", landed}} {
+		if _, err := g.run("rev-parse", "--verify", c[1]+"^{commit}"); err != nil {
+			return fail("%s commit unavailable: %w", c[0], err)
+		}
 	}
 	if onTarget, err := g.IsAncestor(landed, target); err != nil || !onTarget {
 		return fail("landed commit is not on the fetched target")
