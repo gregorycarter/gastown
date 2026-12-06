@@ -3,7 +3,12 @@ package cmd
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/steveyegge/gastown/internal/git"
+	"github.com/steveyegge/gastown/internal/polecat"
+	"github.com/steveyegge/gastown/internal/rig"
 )
 
 func TestSpawnAdmissionSurvivesAllocationUntilDeferredStartup(t *testing.T) {
@@ -90,4 +95,32 @@ func TestSpawnAdmissionReleasedWhenDeferredStartupFails(t *testing.T) {
 		t.Fatalf("startup failure leaked its reservation: %v", err)
 	}
 	available.Release()
+}
+
+// hq-mbtpd3: the spawned polecat's name lease is released with the admission
+// (every dispatch defers ReleaseAdmission) and before rollback removes the
+// polecat, which takes the same lifecycle lock in this process.
+func TestSpawnNameLeaseReleasedWithAdmissionAndBeforeCleanup(t *testing.T) {
+	rigPath := filepath.Join(t.TempDir(), "hisn")
+	mgr := polecat.NewManager(&rig.Rig{Name: "hisn", Path: rigPath}, git.NewGit(rigPath), nil)
+	for _, release := range map[string]func(*SpawnedPolecatInfo){
+		"admission": func(s *SpawnedPolecatInfo) { s.ReleaseAdmission() },
+		"cleanup":   func(s *SpawnedPolecatInfo) { s.releaseNameLease() },
+	} {
+		lease, err := mgr.LeaseLifecycle("new")
+		if err != nil {
+			t.Fatal(err)
+		}
+		info := &SpawnedPolecatInfo{RigName: "hisn", PolecatName: "new", nameLease: lease}
+		if _, err := mgr.LeaseLifecycle("new"); !errors.Is(err, polecat.ErrPolecatLeased) {
+			t.Fatalf("second lease while held = %v, want ErrPolecatLeased", err)
+		}
+		release(info)
+		release(info)
+		again, err := mgr.LeaseLifecycle("new")
+		if err != nil {
+			t.Fatalf("lease leaked: %v", err)
+		}
+		again.Release()
+	}
 }

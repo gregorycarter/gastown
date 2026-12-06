@@ -221,7 +221,12 @@ func (m *Manager) lockPolecat(name string) (*flock.Flock, error) {
 	if err := os.MkdirAll(lockDir, 0755); err != nil {
 		return nil, fmt.Errorf("creating lock dir: %w", err)
 	}
-	lockPath := filepath.Join(lockDir, fmt.Sprintf("polecat-%s.lock", name))
+	// hq-mbtpd3: a dispatch in this process holds the lock until its session
+	// starts; a second flock from this process would wait on itself forever.
+	if leasedInProcess(m.rig.Path, name) {
+		return nil, fmt.Errorf("%w: %s", ErrPolecatLeased, name)
+	}
+	lockPath := polecatLockPath(m.rig.Path, name)
 	fl := flock.New(lockPath)
 	if err := fl.Lock(); err != nil {
 		return nil, fmt.Errorf("acquiring polecat lock for %s: %w", name, err)
@@ -661,12 +666,22 @@ func (m *Manager) Add(name string) (*Polecat, error) {
 // (GH#2215) by holding the pool lock through directory creation, ensuring
 // no concurrent process can allocate the same name.
 func (m *Manager) AllocateAndAdd(opts AddOptions) (string, *Polecat, error) {
+	name, p, lease, err := m.AllocateAndAddLeased(opts)
+	lease.Release()
+	return name, p, err
+}
+
+// AllocateAndAddLeased is AllocateAndAdd that keeps the new polecat's lifecycle
+// lock on success. The dispatcher hands the lease to session start, so the name
+// cannot be retired, nuked or re-allocated before its session exists
+// (hq-mbtpd3). The caller must Release it.
+func (m *Manager) AllocateAndAddLeased(opts AddOptions) (string, *Polecat, *NameLease, error) {
 	// Hold pool lock across allocation + directory creation to close the
 	// race window where a concurrent AllocateName could miss the pending
 	// marker and reallocate the same name.
 	poolLock, err := m.lockPool()
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 
 	m.reconcilePoolInternal()
@@ -674,27 +689,27 @@ func (m *Manager) AllocateAndAdd(opts AddOptions) (string, *Polecat, error) {
 	name, err := m.namePool.Allocate()
 	if err != nil {
 		_ = poolLock.Unlock()
-		return "", nil, err
+		return "", nil, nil, err
 	}
 
 	if err := m.namePool.Save(); err != nil {
 		_ = poolLock.Unlock()
-		return "", nil, fmt.Errorf("saving pool state: %w", err)
+		return "", nil, nil, fmt.Errorf("saving pool state: %w", err)
 	}
 
 	// Acquire per-polecat lock while still holding pool lock
-	polecatLock, err := m.lockPolecat(name)
+	lease, err := m.leasePolecat(name)
 	if err != nil {
 		_ = poolLock.Unlock()
-		return "", nil, err
+		return "", nil, nil, err
 	}
 
 	// Create polecat directory while holding both locks
 	polecatDir := m.polecatDir(name)
 	if err := os.MkdirAll(polecatDir, 0755); err != nil {
-		_ = polecatLock.Unlock()
+		lease.Release()
 		_ = poolLock.Unlock()
-		return "", nil, fmt.Errorf("creating polecat dir: %w", err)
+		return "", nil, nil, fmt.Errorf("creating polecat dir: %w", err)
 	}
 
 	// Kill any lingering tmux session for this name (gt-pqf9x)
@@ -713,11 +728,11 @@ func (m *Manager) AllocateAndAdd(opts AddOptions) (string, *Polecat, error) {
 	// addWithOptionsLocked expects the polecat directory to already exist
 	// and the polecat lock to be held by the caller.
 	p, err := m.addWithOptionsLocked(name, opts, polecatDir)
-	_ = polecatLock.Unlock()
 	if err != nil {
-		return "", nil, err
+		lease.Release()
+		return "", nil, nil, err
 	}
-	return name, p, nil
+	return name, p, lease, nil
 }
 
 // addWithOptionsLocked performs the expensive parts of polecat creation
@@ -1418,6 +1433,37 @@ func (m *Manager) RemoveSkeleton(name string) (retErr error) {
 	return m.removeWithOptionsLocked(name, true, true, false, true)
 }
 
+// LeaseLifecycle takes the polecat's lifecycle lock for a multi-step operation
+// such as nuke, which kills the session before it removes the worktree. Holding
+// it across both steps keeps a dispatch from starting a session in between
+// (hq-mbtpd3). Use the *WithLease removal methods while it is held.
+func (m *Manager) LeaseLifecycle(name string) (*NameLease, error) {
+	return m.leasePolecat(name)
+}
+
+// RemoveWithLease is RemoveWithOptions for a caller holding the name's lease.
+func (m *Manager) RemoveWithLease(lease *NameLease, force, nuclear, selfNuke bool) (retErr error) {
+	name := lease.Name()
+	defer func() { telemetry.RecordPolecatRemove(context.Background(), name, retErr) }()
+	if !lease.covers(m.rig.Path, name) {
+		return fmt.Errorf("%w: lease is not held", ErrPolecatLeased)
+	}
+	return m.removeWithOptionsLocked(name, force, nuclear, selfNuke, false)
+}
+
+// RemoveSkeletonWithLease is RemoveSkeleton for a caller holding the name's lease.
+func (m *Manager) RemoveSkeletonWithLease(lease *NameLease) (retErr error) {
+	name := lease.Name()
+	defer func() { telemetry.RecordPolecatRemove(context.Background(), name, retErr) }()
+	if !lease.covers(m.rig.Path, name) {
+		return fmt.Errorf("%w: lease is not held", ErrPolecatLeased)
+	}
+	if git.EnsureOwnWorktree(m.clonePath(name)) == nil {
+		return fmt.Errorf("polecat %s has a real worktree; use the normal removal", name)
+	}
+	return m.removeWithOptionsLocked(name, true, true, false, true)
+}
+
 // removePreflightStopWait bounds the wait for a stopped async preflight's runner.
 var removePreflightStopWait = 45 * time.Second
 
@@ -1835,13 +1881,30 @@ func (m *Manager) RepairWorktreeWithOptions(name string, force bool, opts AddOpt
 //  4. Reset agent bead and set hook_bead atomically
 //  5. Return polecat in working state
 func (m *Manager) ReuseIdlePolecat(name string, opts AddOptions) (*Polecat, error) {
-	// Acquire per-polecat file lock to prevent concurrent reuse/remove races
-	fl, err := m.lockPolecat(name)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = fl.Unlock() }()
+	p, lease, err := m.ReuseIdlePolecatLeased(name, opts)
+	lease.Release()
+	return p, err
+}
 
+// ReuseIdlePolecatLeased is ReuseIdlePolecat that keeps the polecat's lifecycle
+// lock on success, for the dispatcher to hand to session start (hq-mbtpd3).
+// The caller must Release it.
+func (m *Manager) ReuseIdlePolecatLeased(name string, opts AddOptions) (*Polecat, *NameLease, error) {
+	// Acquire per-polecat file lock to prevent concurrent reuse/remove races
+	lease, err := m.leasePolecat(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	p, err := m.reuseIdlePolecatLocked(name, opts)
+	if err != nil {
+		lease.Release()
+		return nil, nil, err
+	}
+	return p, lease, nil
+}
+
+// reuseIdlePolecatLocked does the reuse; the caller holds the polecat lock.
+func (m *Manager) reuseIdlePolecatLocked(name string, opts AddOptions) (*Polecat, error) {
 	if !m.exists(name) {
 		return nil, ErrPolecatNotFound
 	}

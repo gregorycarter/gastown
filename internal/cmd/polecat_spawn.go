@@ -38,14 +38,32 @@ type SpawnedPolecatInfo struct {
 	account   string
 	agent     string
 	admission *polecatAdmissionHandle
+	// nameLease is the polecat's lifecycle lock, held from allocation/reuse
+	// until StartSession so the name cannot be retired or nuked before its
+	// session exists (hq-mbtpd3).
+	nameLease *polecat.NameLease
 }
 
 // ReleaseAdmission also covers formula/hook errors before StartSession. All
 // dispatch callers defer it immediately after receiving the spawned worker.
+// It releases the polecat's name lease too.
 func (s *SpawnedPolecatInfo) ReleaseAdmission() {
-	if s != nil && s.admission != nil {
+	if s == nil {
+		return
+	}
+	if s.admission != nil {
 		s.admission.Release()
 		s.admission = nil
+	}
+	s.releaseNameLease()
+}
+
+// releaseNameLease must run before anything in this process removes the
+// spawned polecat (rollback), which takes the same lifecycle lock.
+func (s *SpawnedPolecatInfo) releaseNameLease() {
+	if s != nil && s.nameLease != nil {
+		s.nameLease.Release()
+		s.nameLease = nil
 	}
 }
 
@@ -256,7 +274,8 @@ func SpawnPolecatForSling(rigName string, opts SlingSpawnOptions) (spawned *Spaw
 			ResumeBranch: opts.ResumeBranch,
 		}
 		reuseOK := false
-		if _, err := polecatMgr.ReuseIdlePolecat(polecatName, addOpts); err != nil {
+		var reuseLease *polecat.NameLease
+		if _, lease, err := polecatMgr.ReuseIdlePolecatLeased(polecatName, addOpts); err != nil {
 			// kasb-fxi7k: the screen picked it but the live gate said no; do
 			// not pick it again in this scheduler pass.
 			polecat.MarkPassReuseRefused(r.Path, polecatName)
@@ -267,14 +286,17 @@ func SpawnPolecatForSling(rigName string, opts SlingSpawnOptions) (spawned *Spaw
 			}
 		} else {
 			reuseOK = true
+			reuseLease = lease
 		}
 
 		if reuseOK {
 			polecatObj, err := polecatMgr.Get(polecatName)
 			if err != nil {
+				reuseLease.Release()
 				return nil, fmt.Errorf("getting idle polecat after reuse: %w", err)
 			}
 			if err := verifyWorktreeExists(polecatObj.ClonePath); err != nil {
+				reuseLease.Release()
 				return nil, fmt.Errorf("worktree verification failed for reused %s: %w", polecatName, err)
 			}
 
@@ -302,6 +324,7 @@ func SpawnPolecatForSling(rigName string, opts SlingSpawnOptions) (spawned *Spaw
 				Branch:      polecatObj.Branch,
 				account:     opts.Account,
 				agent:       opts.Agent,
+				nameLease:   reuseLease,
 			}, nil
 		}
 	}
@@ -364,7 +387,7 @@ func SpawnPolecatForSling(rigName string, opts SlingSpawnOptions) (spawned *Spaw
 	// No idle polecat available — allocate and create atomically (GH#2215).
 	// AllocateAndAdd holds the pool lock through directory creation, preventing
 	// concurrent processes from allocating the same name.
-	polecatName, _, err := polecatMgr.AllocateAndAdd(addOpts)
+	polecatName, _, nameLease, err := polecatMgr.AllocateAndAddLeased(addOpts)
 	if err != nil {
 		return nil, fmt.Errorf("allocating and creating polecat: %w", err)
 	}
@@ -373,6 +396,7 @@ func SpawnPolecatForSling(rigName string, opts SlingSpawnOptions) (spawned *Spaw
 	// Get polecat object for path info
 	polecatObj, err := polecatMgr.Get(polecatName)
 	if err != nil {
+		nameLease.Release()
 		return nil, fmt.Errorf("getting polecat after creation: %w", err)
 	}
 
@@ -380,6 +404,7 @@ func SpawnPolecatForSling(rigName string, opts SlingSpawnOptions) (spawned *Spaw
 	// The identity bead may exist but worktree creation can fail silently
 	if err := verifyWorktreeExists(polecatObj.ClonePath); err != nil {
 		// Clean up the partial state before returning error
+		nameLease.Release()                      // Remove takes the same lock
 		_ = polecatMgr.Remove(polecatName, true) // force=true to clean up partial state
 		return nil, fmt.Errorf("worktree verification failed for %s: %w\nHint: try 'gt polecat nuke %s/%s --force' to clean up",
 			polecatName, err, rigName, polecatName)
@@ -413,6 +438,7 @@ func SpawnPolecatForSling(rigName string, opts SlingSpawnOptions) (spawned *Spaw
 		Branch:      polecatObj.Branch,
 		account:     opts.Account,
 		agent:       opts.Agent,
+		nameLease:   nameLease,
 	}, nil
 }
 
@@ -460,6 +486,7 @@ func (s *SpawnedPolecatInfo) StartSession() (string, error) {
 	startOpts := polecat.SessionStartOptions{
 		RuntimeConfigDir: claudeConfigDir,
 		Agent:            s.agent,
+		NameLease:        s.nameLease,
 	}
 	if err := polecatSessMgr.Start(s.PolecatName, startOpts); err != nil {
 		return "", fmt.Errorf("starting session: %w", err)

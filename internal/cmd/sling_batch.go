@@ -231,6 +231,9 @@ func runBatchSling(beadIDs []string, rigName string, townBeadsDir string) error 
 // preventing orphaned polecats from accumulating. Cleans up worktree, agent bead, git branch,
 // and optionally the associated auto-convoy.
 func cleanupSpawnedPolecat(spawnInfo *SpawnedPolecatInfo, rigName, convoyID string) {
+	// The removal below takes the polecat's lifecycle lock; the spawn's own
+	// name lease must be released first (hq-mbtpd3).
+	spawnInfo.releaseNameLease()
 	townRoot, err := workspace.FindFromCwdOrError()
 	if err != nil {
 		return

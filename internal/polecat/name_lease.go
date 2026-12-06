@@ -1,0 +1,83 @@
+package polecat
+
+import (
+	"errors"
+	"fmt"
+	"path/filepath"
+	"sync"
+
+	"github.com/gofrs/flock"
+)
+
+// ErrPolecatLeased: this process has handed the polecat's lifecycle lock to a
+// dispatch that has not started its session yet. Taking the same flock again
+// from this process would block forever, so lifecycle operations fail closed.
+var ErrPolecatLeased = errors.New("polecat is being dispatched by this process")
+
+// ErrWorktreeUnavailable: the polecat worktree is missing or is not its own git
+// worktree, so an agent started there would run git against an enclosing repo.
+var ErrWorktreeUnavailable = errors.New("polecat worktree unavailable")
+
+// NameLease is the per-polecat lifecycle lock (the one nuke, retire, reuse, add
+// and session start take) held from name allocation or idle reuse until the
+// dispatch has started the session (hq-mbtpd3). While it is held, no other
+// process can retire, nuke or re-allocate the name: on 5 Dec the scheduler
+// reused synth in the minute it was retired and started a session whose
+// worktree no longer existed.
+type NameLease struct {
+	name string
+	path string
+	fl   *flock.Flock
+	once sync.Once
+}
+
+// leasedLocks maps lock paths to the leases this process holds.
+var leasedLocks sync.Map
+
+func polecatLockPath(rigPath, name string) string {
+	return filepath.Join(rigPath, ".runtime", "locks", fmt.Sprintf("polecat-%s.lock", name))
+}
+
+// leasePolecat takes the polecat's lifecycle lock and keeps it for the caller.
+func (m *Manager) leasePolecat(name string) (*NameLease, error) {
+	fl, err := m.lockPolecat(name)
+	if err != nil {
+		return nil, err
+	}
+	lease := &NameLease{name: name, path: polecatLockPath(m.rig.Path, name), fl: fl}
+	leasedLocks.Store(lease.path, lease)
+	return lease, nil
+}
+
+// Name returns the leased polecat name.
+func (l *NameLease) Name() string {
+	if l == nil {
+		return ""
+	}
+	return l.name
+}
+
+// Release unlocks the lease. Safe to call more than once and on nil.
+func (l *NameLease) Release() {
+	if l == nil {
+		return
+	}
+	l.once.Do(func() {
+		leasedLocks.Delete(l.path)
+		_ = l.fl.Unlock()
+	})
+}
+
+// covers reports whether l is a live lease for name in the rig at rigPath.
+func (l *NameLease) covers(rigPath, name string) bool {
+	if l == nil || l.name != name || l.path != polecatLockPath(rigPath, name) {
+		return false
+	}
+	held, ok := leasedLocks.Load(l.path)
+	return ok && held == l
+}
+
+func leasedInProcess(rigPath, name string) bool {
+	_, ok := leasedLocks.Load(polecatLockPath(rigPath, name))
+	return ok
+}

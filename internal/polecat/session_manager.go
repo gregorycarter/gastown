@@ -90,6 +90,10 @@ type SessionStartOptions struct {
 	// StartupInstructions carry the validated same-MR recovery directions to
 	// both hook-capable and delayed-nudge runtimes without rebonding a formula.
 	StartupInstructions string
+	// NameLease is the lifecycle lock the dispatcher has held since it
+	// allocated or reused this polecat (hq-mbtpd3). Start uses it instead of
+	// taking the lock again; the caller still releases it.
+	NameLease *NameLease
 }
 
 // SessionInfo contains information about a running polecat session.
@@ -334,13 +338,32 @@ func (m *SessionManager) polecatSlot(polecat string) int {
 func (m *SessionManager) Start(polecat string, opts SessionStartOptions) error {
 	// Serialize startup with sandbox retirement/reuse. A tmux session does not
 	// exist during early setup, so liveness alone cannot protect that window.
-	fl, lockErr := (&Manager{rig: m.rig}).lockPolecat(polecat)
-	if lockErr != nil {
-		return lockErr
+	if opts.NameLease != nil {
+		if !opts.NameLease.covers(m.rig.Path, polecat) {
+			return fmt.Errorf("%w: lease for %q does not cover %s", ErrPolecatLeased, opts.NameLease.Name(), polecat)
+		}
+	} else {
+		fl, lockErr := (&Manager{rig: m.rig}).lockPolecat(polecat)
+		if lockErr != nil {
+			return lockErr
+		}
+		defer fl.Unlock()
 	}
-	defer fl.Unlock()
 	if !m.hasPolecat(polecat) {
 		return fmt.Errorf("%w: %s", ErrPolecatNotFound, polecat)
+	}
+
+	// Determine working directory
+	workDir := opts.WorkDir
+	if workDir == "" {
+		workDir = m.clonePath(polecat)
+	}
+	// hq-mbtpd3: never start an agent in a missing worktree or in a directory
+	// that is not its own git worktree. Without its own .git, git resolves
+	// upward to the town repo and the agent could commit or push there. Check
+	// before anything below can create files in workDir.
+	if err := git.EnsureOwnWorktree(workDir); err != nil {
+		return fmt.Errorf("%w: %s: %v", ErrWorktreeUnavailable, polecat, err)
 	}
 
 	sessionID := m.SessionName(polecat)
@@ -376,11 +399,6 @@ func (m *SessionManager) Start(polecat string, opts SessionStartOptions) error {
 		}
 	}
 
-	// Determine working directory
-	workDir := opts.WorkDir
-	if workDir == "" {
-		workDir = m.clonePath(polecat)
-	}
 	if opts.PreserveBranch != "" {
 		if err := validatePreservedSession(workDir, opts); err != nil {
 			return err

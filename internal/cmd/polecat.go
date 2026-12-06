@@ -2168,6 +2168,15 @@ func nukePolecatFullWithOptions(polecatName, rigName string, mgr *polecat.Manage
 		return err
 	}
 
+	// hq-mbtpd3: hold the polecat's lifecycle lock from the session kill through
+	// worktree removal, so a dispatch cannot reuse the name and start a session
+	// in between (or wait and then start one in the removed worktree).
+	lease, err := mgr.LeaseLifecycle(polecatName)
+	if err != nil {
+		return fmt.Errorf("locking %s/%s for nuke: %w", rigName, polecatName, err)
+	}
+	defer lease.Release()
+
 	t := tmux.NewTmux()
 
 	// Step 1: Kill tmux session unconditionally to prevent ghost sessions
@@ -2248,9 +2257,9 @@ func nukePolecatFullWithOptions(polecatName, rigName string, mgr *polecat.Manage
 	}
 
 	// Step 3: Delete worktree (nuclear=true to bypass safety checks for stale polecats)
-	removeFn := func() error { return mgr.RemoveWithOptions(polecatName, opts.Force, true, false) }
+	removeFn := func() error { return mgr.RemoveWithLease(lease, opts.Force, true, false) }
 	if skeleton {
-		removeFn = func() error { return mgr.RemoveSkeleton(polecatName) }
+		removeFn = func() error { return mgr.RemoveSkeletonWithLease(lease) }
 	}
 	if err := removeFn(); err != nil {
 		if errors.Is(err, polecat.ErrPolecatNotFound) {
