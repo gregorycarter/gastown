@@ -1278,7 +1278,13 @@ func (m *DoltServerManager) checkBackupFreshness() []string {
 	}
 
 	live := m.liveDataDirDatabases()
-	state, _ := readDoltBackupState(filepath.Join(m.townRoot, ".runtime", "dolt-backup-state.json"))
+	if len(live) == 0 {
+		live = nil // unreadable or empty data dir: check every backup
+	}
+	state, err := readDoltBackupState(filepath.Join(m.townRoot, ".runtime", "dolt-backup-state.json"))
+	if err != nil && m.logger != nil {
+		m.logger("Warning: backup freshness: cannot read backup state, using directory mtimes: %v", err)
+	}
 
 	const staleThreshold = 2 * time.Hour
 	now := time.Now()
@@ -1287,16 +1293,25 @@ func (m *DoltServerManager) checkBackupFreshness() []string {
 		if !entry.IsDir() {
 			continue
 		}
+		s, hasState := state[entry.Name()]
 		if live != nil && !live[entry.Name()] {
-			continue // database removed from the server; its backup is an archive
+			// Database removed from the server; its backup is an archive — unless
+			// the patrol is still trying to sync it (a database that vanished from
+			// the data dir by accident must keep warning).
+			if !hasState || now.Sub(s.LastAttempt) > staleThreshold {
+				continue
+			}
 		}
 		dbInfo, err := entry.Info()
 		if err != nil {
 			continue
 		}
 		last := dbInfo.ModTime()
-		if s, ok := state[entry.Name()]; ok && s.LastSuccess.After(last) {
+		if hasState && s.LastSuccess.After(last) {
 			last = s.LastSuccess
+		}
+		if last.After(now) {
+			last = now // a clock that ran ahead must not hide staleness for long
 		}
 		age := now.Sub(last)
 		if age > staleThreshold {

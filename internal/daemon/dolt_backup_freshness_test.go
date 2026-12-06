@@ -102,3 +102,63 @@ func TestBackupFreshnessChecksAllWhenDataDirUnreadable(t *testing.T) {
 		t.Fatalf("unreadable data dir should fall back to checking every backup, got %v", w)
 	}
 }
+
+func TestBackupFreshnessEmptyDataDirChecksAll(t *testing.T) {
+	m, _ := backupFreshnessFixture(t, nil, map[string]time.Duration{"db": 3 * time.Hour})
+	if err := os.MkdirAll(m.config.DataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if w := m.checkBackupFreshness(); !warnedFor(w, "db") {
+		t.Fatalf("empty data dir should fall back to checking every backup, got %v", w)
+	}
+}
+
+func TestBackupFreshnessVanishedDatabaseStillAttemptedWarns(t *testing.T) {
+	m, town := backupFreshnessFixture(t, []string{"other"}, map[string]time.Duration{"gone": 3 * time.Hour})
+	state := map[string]doltBackupState{
+		"gone": {Failures: 2, LastSuccess: time.Now().Add(-3 * time.Hour), LastAttempt: time.Now().Add(-time.Minute), Error: "no such dir"},
+	}
+	if err := writeDoltBackupState(filepath.Join(town, ".runtime", "dolt-backup-state.json"), state); err != nil {
+		t.Fatal(err)
+	}
+	if w := m.checkBackupFreshness(); !warnedFor(w, "gone") {
+		t.Fatalf("a database the patrol still syncs must warn even if missing from the data dir, got %v", w)
+	}
+}
+
+func TestBackupFreshnessCorruptStateFallsBackToMtime(t *testing.T) {
+	m, town := backupFreshnessFixture(t, []string{"db"}, map[string]time.Duration{"db": 3 * time.Hour})
+	f := filepath.Join(town, ".runtime", "dolt-backup-state.json")
+	if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f, []byte("{\"db\": {\"lastSu"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var logged []string
+	m.logger = func(format string, v ...interface{}) { logged = append(logged, format) }
+	if w := m.checkBackupFreshness(); !warnedFor(w, "db") {
+		t.Fatalf("corrupt state should fall back to mtime and warn, got %v", w)
+	}
+	if len(logged) == 0 {
+		t.Fatal("expected the state read error to be logged")
+	}
+}
+
+func TestBackupFreshnessNonUTCOffsetAndNewerMtime(t *testing.T) {
+	m, town := backupFreshnessFixture(t, []string{"a", "b"}, map[string]time.Duration{
+		"a": 5 * time.Hour,
+		"b": time.Minute, // mtime newer than a stale LastSuccess
+	})
+	zone := time.FixedZone("X", -7*3600)
+	state := map[string]doltBackupState{
+		"a": {LastSuccess: time.Now().Add(-10 * time.Minute).In(zone), LastAttempt: time.Now().In(zone)},
+		"b": {LastSuccess: time.Now().Add(-9 * time.Hour), LastAttempt: time.Now()},
+	}
+	if err := writeDoltBackupState(filepath.Join(town, ".runtime", "dolt-backup-state.json"), state); err != nil {
+		t.Fatal(err)
+	}
+	if w := m.checkBackupFreshness(); len(w) != 0 {
+		t.Fatalf("expected no warnings, got %v", w)
+	}
+}
