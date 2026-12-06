@@ -57,6 +57,9 @@ func parseBranchName(branch string) branchInfo {
 }
 
 func runMqSubmit(cmd *cobra.Command, args []string) error {
+	if err := validateMQSubmitPartial(mqSubmitPartial, mqSubmitNoCleanup); err != nil {
+		return err
+	}
 	// Find workspace
 	townRoot, err := workspace.FindFromCwdOrError()
 	if err != nil {
@@ -251,14 +254,10 @@ func runMqSubmit(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("existing merge request validation failed: %w", err)
 		}
 		mrIssue = existingMR
-		// A --partial resubmission of an existing MR must still mark it partial,
-		// or its landing would close the source.
-		if fields := beads.ParseMRFields(existingMR); mqSubmitPartial && fields != nil && !fields.Partial {
-			fields.Partial = true
-			desc := beads.SetMRFields(existingMR, fields)
-			if err := bd.Update(existingMR.ID, beads.UpdateOptions{Description: &desc}); err != nil {
-				return fmt.Errorf("marking existing MR %s partial: %w", existingMR.ID, err)
-			}
+		// The reused MR takes this submission's partial-ness: a --partial
+		// resubmission must not close the source, and a full one must.
+		if err := syncMRPartial(bd.Update, existingMR, mqSubmitPartial); err != nil {
+			return err
 		}
 		fmt.Printf("%s MR already exists (idempotent)\n", style.Bold.Render("✓"))
 	} else {
@@ -327,6 +326,46 @@ func runMqSubmit(cmd *cobra.Command, args []string) error {
 	}
 
 	return nil
+}
+
+// validateMQSubmitPartial: a partial submission keeps working on the source,
+// so it must not trigger the polecat auto-cleanup that ends the session.
+func validateMQSubmitPartial(partial, noCleanup bool) error {
+	if partial && !noCleanup {
+		return fmt.Errorf("--partial requires --no-cleanup: the polecat keeps working on the source after a partial submission, and auto-cleanup would shut it down")
+	}
+	return nil
+}
+
+// syncMRPartial makes a reused MR's partial field match the current
+// submission, writing only when it differs.
+func syncMRPartial(update func(id string, opts beads.UpdateOptions) error, mr *beads.Issue, partial bool) error {
+	if mr == nil {
+		return nil
+	}
+	desc := beads.SetMRPartial(mr.Description, partial)
+	if desc == mr.Description {
+		return nil
+	}
+	if err := update(mr.ID, beads.UpdateOptions{Description: &desc}); err != nil {
+		return fmt.Errorf("setting partial=%v on reused MR %s: %w", partial, mr.ID, err)
+	}
+	mr.Description = desc
+	return nil
+}
+
+// clearDoneMRPartial: gt done is a full submission, so the MR it ends up on
+// (new, checkpointed, reused by branch+SHA, or a resumed conflict MR) must not
+// keep an earlier --partial.
+func clearDoneMRPartial(show func(string) (*beads.Issue, error), update func(string, beads.UpdateOptions) error, mrID string) error {
+	if strings.TrimSpace(mrID) == "" {
+		return nil
+	}
+	mr, err := show(mrID)
+	if err != nil || mr == nil {
+		return fmt.Errorf("re-reading MR %s to clear partial: %v", mrID, err)
+	}
+	return syncMRPartial(update, mr, false)
 }
 
 // mqSubmitDescription builds the MR bead's field block. partial records a

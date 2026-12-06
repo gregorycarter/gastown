@@ -2145,6 +2145,13 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 		}
 
 	afterMR:
+		// gt done is a full submission. An MR it reuses (checkpoint, same
+		// branch+SHA, or conflict remediation) may still carry an earlier
+		// gt mq submit --partial; clear it or the landing keeps the source open.
+		if partialErr := clearDoneMRPartial(bd.Show, bd.Update, mrID); partialErr != nil {
+			doneErrors = append(doneErrors, partialErr.Error())
+			style.PrintWarning("%v\nThe source will stay open after this MR lands; clear 'partial: true' on %s.", partialErr, mrID)
+		}
 		// kasb-eel8t.6: an MR found by checkpoint/idempotency must carry the
 		// pending preflight binding too, or the lander would not wait for it.
 		if asyncPF != nil && mrID != "" {

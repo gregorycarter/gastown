@@ -161,7 +161,7 @@ func TestKasbResubmissionChangesOnlyOriginalMRHead(t *testing.T) {
 	mr, _, _ := kasbRecoveryFixture()
 	before := beads.ParseMRFields(mr)
 	mr.Description += "\noperator_note: preserve this\n"
-	updated, err := kasbResubmittedDescription(mr, strings.Repeat("c", 40))
+	updated, err := kasbResubmittedDescription(mr, strings.Repeat("c", 40), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +172,7 @@ func TestKasbResubmissionChangesOnlyOriginalMRHead(t *testing.T) {
 		t.Fatal(updated)
 	}
 	mr.Description += "commit-sha: " + strings.Repeat("b", 40)
-	if _, err := kasbResubmittedDescription(mr, strings.Repeat("c", 40)); err == nil {
+	if _, err := kasbResubmittedDescription(mr, strings.Repeat("c", 40), false); err == nil {
 		t.Fatal("ambiguous head accepted")
 	}
 }

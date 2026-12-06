@@ -241,6 +241,7 @@ type mqPostMergeBranchCleanup struct {
 	Branch        string
 	NoBranch      bool
 	Skipped       bool
+	Partial       bool // partial MR: the worker continues on this branch
 	Disabled      bool
 	OpenPR        bool
 	AlreadyGone   bool
@@ -619,6 +620,8 @@ func runMQPostMerge(_ *cobra.Command, args []string) error {
 		fmt.Printf("  %s No branch name in MR (skipping branch delete)\n", style.Dim.Render("○"))
 	} else if branchCleanup.Skipped {
 		fmt.Printf("  %s Branch delete skipped (--skip-branch-delete)\n", style.Dim.Render("○"))
+	} else if branchCleanup.Partial {
+		fmt.Printf("  %s Branch kept for the worker (partial submission): %s\n", style.Dim.Render("○"), mr.Branch)
 	} else if branchCleanup.Disabled {
 		fmt.Printf("  %s Branch delete disabled by config\n", style.Dim.Render("○"))
 	} else if branchCleanup.OpenPR {
@@ -733,6 +736,13 @@ func cleanupMQPostMergeBranch(rigPath string, rigGit mqPostMergeGit, mr *refiner
 	}
 	if skipBranchDelete {
 		cleanup.Skipped = true
+		return cleanup, nil
+	}
+	// A partial MR's worker keeps working on this branch. Deleting it would
+	// also leave a stale tracking ref that fails the worker's next
+	// --force-with-lease push.
+	if mr.Partial {
+		cleanup.Partial = true
 		return cleanup, nil
 	}
 	if !mqDeleteMergedBranchesEnabled(rigPath) {

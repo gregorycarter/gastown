@@ -16,7 +16,9 @@ import (
 	"github.com/steveyegge/gastown/internal/workspace"
 )
 
-func kasbResubmittedDescription(mr *beads.Issue, head string) (string, error) {
+// partial states the resubmission's partial-ness afresh (gt mq submit
+// --partial): a recovered MR without --partial closes its source on landing.
+func kasbResubmittedDescription(mr *beads.Issue, head string, partial bool) (string, error) {
 	if !mqResumeSHA.MatchString(head) {
 		return "", fmt.Errorf("invalid submitted head")
 	}
@@ -39,8 +41,11 @@ func kasbResubmittedDescription(mr *beads.Issue, head string) (string, error) {
 	if count != 1 {
 		return "", fmt.Errorf("ambiguous submitted head")
 	}
-	return strings.Join(lines, "\n"), nil
+	return beads.SetMRPartial(strings.Join(lines, "\n"), partial), nil
 }
+
+// mqResubmitRecoveryPartial keeps a recovered prerequisite MR partial.
+var mqResubmitRecoveryPartial bool
 
 // kasbResubmitUpdateArgs builds the bd update that resubmits a recovered MR and
 // the status the MR must have afterwards. It clears only the recovery hold
@@ -86,7 +91,7 @@ func kasbResubmitStatusConfirmed(mr *beads.Issue, wantStatus string) bool {
 }
 
 func init() {
-	mqCmd.AddCommand(&cobra.Command{Use: "resubmit-recovery <rig> <mr-id>", Short: "Reopen the original Kasb MR after verifying its new patch receipt", Args: cobra.ExactArgs(2), RunE: func(cmd *cobra.Command, args []string) error {
+	resubmitCmd := &cobra.Command{Use: "resubmit-recovery <rig> <mr-id>", Short: "Reopen the original Kasb MR after verifying its new patch receipt", Args: cobra.ExactArgs(2), RunE: func(cmd *cobra.Command, args []string) error {
 		if args[0] != "kasb_core" {
 			return fmt.Errorf("use the rig's existing resubmission path")
 		}
@@ -177,7 +182,7 @@ func init() {
 		if err != nil || actual != head {
 			return fmt.Errorf("head changed after proof check")
 		}
-		description, err := kasbResubmittedDescription(fresh.MR, head)
+		description, err := kasbResubmittedDescription(fresh.MR, head, mqResubmitRecoveryPartial)
 		if err != nil {
 			return err
 		}
@@ -212,7 +217,9 @@ func init() {
 		}
 		fmt.Fprintf(cmd.OutOrStdout(), "Reopened original MR %s at %s; run gt done to finish the existing source.\n", r.MR, head)
 		return nil
-	}})
+	}}
+	resubmitCmd.Flags().BoolVar(&mqResubmitRecoveryPartial, "partial", false, "The recovered MR is still a prerequisite (gt mq submit --partial): landing it keeps the source open")
+	mqCmd.AddCommand(resubmitCmd)
 }
 
 // hq-bkgtkk: each receipt check ran under a fixed 60 s; preflight.py

@@ -243,7 +243,7 @@ func TestPreflightGateLegacyMRLandsAsBefore(t *testing.T) {
 func TestKasbResubmissionDropsAsyncPreflightBinding(t *testing.T) {
 	mr, _, _ := kasbRecoveryFixture()
 	mr.Description = asyncpreflight.WithDescriptionFields(mr.Description, "/r/.runtime/async-preflight/x.json")
-	updated, err := kasbResubmittedDescription(mr, strings.Repeat("c", 40))
+	updated, err := kasbResubmittedDescription(mr, strings.Repeat("c", 40), false)
 	if err != nil {
 		t.Fatal(err)
 	}

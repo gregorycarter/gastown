@@ -145,6 +145,8 @@ func conflictRemediationMRDescription(mr *beads.Issue, fields *beads.MRFields, t
 	}
 	updated.CommitSHA = commitSHA
 	updated.ConflictTaskID = taskID
+	// gt done is a full submission: the resumed MR must close the source.
+	updated.Partial = false
 	if preVerified {
 		updated.PreVerified = true
 		updated.PreVerifiedAt = strings.TrimSpace(preVerifiedAt)

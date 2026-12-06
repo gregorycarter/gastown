@@ -1404,7 +1404,8 @@ func (e *Engineer) HandleMRInfoSuccess(mr *MRInfo, result ProcessResult) bool {
 	// work branches that should never persist after merge. Other branches
 	// respect the DeleteMergedBranches config.
 	isPolecat := strings.HasPrefix(mr.Branch, "polecat/")
-	if mr.Branch != "" && (e.config.DeleteMergedBranches || isPolecat) {
+	// A partial MR's worker keeps working on its branch: never delete it here.
+	if mr.Branch != "" && !mr.Partial && (e.config.DeleteMergedBranches || isPolecat) {
 		// Remote delete — only polecat branches. Non-polecat branches may belong
 		// to contributor forks with open upstream PRs; deleting them from origin
 		// causes GitHub to auto-close those PRs via head_ref_delete. (GH#2669)

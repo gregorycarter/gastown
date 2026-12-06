@@ -835,6 +835,28 @@ func FormatMRFields(fields *MRFields) string {
 	return strings.Join(lines, "\n")
 }
 
+// SetMRPartial returns description with its partial field set to partial:
+// every existing "partial:" line is dropped and, when partial is true, one
+// "partial: true" line is appended. Other lines are kept byte for byte. Every
+// path that reuses or resubmits an MR states partial-ness afresh, so a full
+// submission never inherits an earlier --partial (hq-mbtpd3 review).
+func SetMRPartial(description string, partial bool) string {
+	var lines []string
+	if description != "" {
+		for _, line := range strings.Split(description, "\n") {
+			key, _, ok := strings.Cut(strings.TrimSpace(line), ":")
+			if ok && strings.EqualFold(strings.TrimSpace(key), "partial") {
+				continue
+			}
+			lines = append(lines, line)
+		}
+	}
+	if partial {
+		lines = append(lines, "partial: true")
+	}
+	return strings.Join(lines, "\n")
+}
+
 // SetMRFields updates an issue's description with the given MR fields.
 // Existing MR field lines are replaced; other content is preserved.
 // Returns the new description string.

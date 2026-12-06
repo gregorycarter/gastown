@@ -860,3 +860,23 @@ func TestClearAgentTerminalHookIfMatches(t *testing.T) {
 		})
 	}
 }
+
+func TestSetMRPartial(t *testing.T) {
+	base := "branch: b\ntarget: main\nsource_issue: x\noperator_note: keep"
+	marked := SetMRPartial(base, true)
+	if marked != base+"\npartial: true" {
+		t.Fatalf("set: %q", marked)
+	}
+	if SetMRPartial(marked, true) != marked {
+		t.Fatal("setting twice must be idempotent")
+	}
+	if got := SetMRPartial(marked, false); got != base {
+		t.Fatalf("clear: %q", got)
+	}
+	if got := SetMRPartial(base, false); got != base {
+		t.Fatalf("clear without field must not change the description: %q", got)
+	}
+	if got := SetMRPartial("partial: false\nPartial:true\nbranch: b", true); got != "branch: b\npartial: true" {
+		t.Fatalf("duplicates: %q", got)
+	}
+}
