@@ -447,6 +447,58 @@ func TestLabelsForAgentBeadReusePreservesOnlySafetyStop(t *testing.T) {
 	}
 }
 
+// kasb-b704h: nuke, retire and idle reuse all reset the agent bead through
+// ResetAgentBeadForReuse; the previous life's done-intent/done-cp labels must go
+// with it, or the witness restarts the reused name as stuck-in-done.
+func TestResetAgentBeadForReuseClearsDoneLifecycleLabels(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses Unix shell script mocks for bd")
+	}
+	tmpDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(tmpDir, ".beads"), 0755); err != nil {
+		t.Fatalf("mkdir .beads: %v", err)
+	}
+	logPath := installMockBDShowRecorder(t, `[{"id":"gt-gastown-polecat-fury","title":"Polecat fury","issue_type":"task","labels":["gt:agent","done-intent:COMPLETED:1764900000","done-cp:pushed:ok:1764900001","done-cp:witness-notified:ok:1764900002","safety_stop:hq-x","idle:2"],"description":"role_type: polecat\nrig: gastown\nagent_state: done\nhook_bead: gt-old"}]`)
+	bd := NewIsolated(tmpDir)
+
+	if err := bd.ResetAgentBeadForReuse("gt-gastown-polecat-fury", "nuked"); err != nil {
+		t.Fatalf("ResetAgentBeadForReuse: %v", err)
+	}
+
+	logOutput := readMockBDLog(t, logPath)
+	var update string
+	for _, line := range strings.Split(logOutput, "\n") {
+		if strings.Contains(line, "update gt-gastown-polecat-fury") {
+			update = line
+		}
+	}
+	if update == "" {
+		t.Fatalf("no update call in mock bd log:\n%s", logOutput)
+	}
+	for _, want := range []string{
+		"--remove-label=done-intent:COMPLETED:1764900000",
+		"--remove-label=done-cp:pushed:ok:1764900001",
+		"--remove-label=done-cp:witness-notified:ok:1764900002",
+	} {
+		if !strings.Contains(update, want) {
+			t.Errorf("update %q missing %s", update, want)
+		}
+	}
+	for _, keep := range []string{"gt:agent", "safety_stop:hq-x", "idle:2"} {
+		if strings.Contains(update, "--remove-label="+keep) {
+			t.Errorf("update %q must not remove %s", update, keep)
+		}
+	}
+}
+
+func TestDoneLifecycleLabels(t *testing.T) {
+	got := DoneLifecycleLabels([]string{"gt:agent", "done-intent:DEFERRED:1", "done-cp:mr-created:x:2", "done-intent:DEFERRED:1", "done-intentional", "safety_stop:a"})
+	want := []string{"done-intent:DEFERRED:1", "done-cp:mr-created:x:2"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("DoneLifecycleLabels = %v, want %v", got, want)
+	}
+}
+
 func installMockBDCreateRecorder(t *testing.T, logPath string) {
 	t.Helper()
 

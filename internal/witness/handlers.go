@@ -1804,6 +1804,16 @@ func detectZombieLiveSession(bd *BdCli, workDir, townRoot, rigName, polecatName,
 	// Legacy detection: Check for done-intent stuck too long (polecat hung in gt done).
 	// gt-dsgp: Restart instead of nuke — the session is stuck trying to exit,
 	// a fresh start will let it retry or pick up its hook cleanly.
+	if doneIntent != nil {
+		// kasb-b704h: a done-intent written before this session started belongs
+		// to an earlier life of the name (or the run before a restart), not to
+		// the agent running now; restarting on it kills live work.
+		if created, err := t.GetSessionCreatedTime(sessionName); err == nil && doneIntentPredatesSession(doneIntent, created) {
+			fmt.Fprintf(os.Stderr, "witness: ignoring %s/%s done-intent from %s: older than session start %s\n",
+				rigName, polecatName, doneIntent.Timestamp.UTC().Format(time.RFC3339), created.UTC().Format(time.RFC3339))
+			doneIntent = nil
+		}
+	}
 	stuckInDone := doneIntent != nil && time.Since(doneIntent.Timestamp) > witCfg.DoneIntentStuckTimeoutD()
 	if stuckInDone {
 		// kasb-84hoc: an old done-intent label is not proof of a hung gt done.
@@ -1925,6 +1935,13 @@ func detectZombieLiveSession(bd *BdCli, workDir, townRoot, rigName, polecatName,
 // MR is still open or blocked while its agent is alive, so the worker has
 // resumed (or is repairing) the work rather than hanging in gt done
 // (kasb-84hoc). Empty means the restart may proceed.
+// doneIntentPredatesSession reports whether a done-intent was written before the
+// live session was created (kasb-b704h). Both are whole Unix seconds; a label
+// from the session's first second counts as the session's own.
+func doneIntentPredatesSession(intent *DoneIntent, sessionCreated time.Time) bool {
+	return intent != nil && !sessionCreated.IsZero() && intent.Timestamp.Before(sessionCreated)
+}
+
 func stuckInDoneRestartVeto(pendingMR, agentAlive bool, preflight string) string {
 	if preflight != "" {
 		return preflight

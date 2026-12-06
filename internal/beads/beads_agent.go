@@ -392,6 +392,25 @@ func labelsForAgentBeadReuse(existing []string) []string {
 	return labels
 }
 
+// IsDoneLifecycleLabel reports whether label records gt done state for one
+// polecat life: done-intent:<type>:<ts> or done-cp:<stage>:<value>:<ts>.
+func IsDoneLifecycleLabel(label string) bool {
+	return strings.HasPrefix(label, "done-intent:") || strings.HasPrefix(label, "done-cp:")
+}
+
+// DoneLifecycleLabels returns the gt done lifecycle labels in labels, deduplicated.
+func DoneLifecycleLabels(labels []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, label := range labels {
+		if IsDoneLifecycleLabel(label) && !seen[label] {
+			out = append(out, label)
+			seen[label] = true
+		}
+	}
+	return out
+}
+
 // ResetAgentBeadForReuse clears all mutable fields on an agent bead without closing it.
 // This is the preferred cleanup method during polecat nuke because it avoids the
 // close/reopen cycle that fails on Dolt backends (tombstone operations not supported,
@@ -434,9 +453,15 @@ func (b *Beads) ResetAgentBeadForReuse(id, reason string) error {
 	fields.PushDiverged = false
 	fields.CompletionTime = ""
 
-	// Update description with cleared fields
+	// Update description with cleared fields. Also drop the previous life's
+	// gt done lifecycle labels: a reused name that inherits done-intent/done-cp
+	// is classified stuck-in-done by the witness and restarted mid-work
+	// (kasb-b704h).
 	description := FormatAgentDescription(issue.Title, fields)
-	if err := target.Update(id, UpdateOptions{Description: &description}); err != nil {
+	if err := target.Update(id, UpdateOptions{
+		Description:  &description,
+		RemoveLabels: DoneLifecycleLabels(issue.Labels),
+	}); err != nil {
 		return fmt.Errorf("resetting agent bead fields: %w", err)
 	}
 

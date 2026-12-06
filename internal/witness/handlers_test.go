@@ -2841,6 +2841,30 @@ func TestStuckInDoneRestartVeto(t *testing.T) {
 	}
 }
 
+// kasb-b704h: a done-intent left by an earlier life of the name (or by the run
+// before a restart) is older than the live session and must not mark it stuck.
+func TestDoneIntentPredatesSession(t *testing.T) {
+	created := time.Unix(1764950000, 0)
+	cases := []struct {
+		name    string
+		intent  *DoneIntent
+		created time.Time
+		want    bool
+	}{
+		{"previous life", extractDoneIntent([]string{"done-intent:COMPLETED:1764900000"}), created, true},
+		{"one second before start", &DoneIntent{ExitType: "COMPLETED", Timestamp: created.Add(-time.Second)}, created, true},
+		{"same second as start", &DoneIntent{ExitType: "COMPLETED", Timestamp: created}, created, false},
+		{"written by this session", &DoneIntent{ExitType: "COMPLETED", Timestamp: created.Add(time.Hour)}, created, false},
+		{"unknown session start", &DoneIntent{ExitType: "COMPLETED", Timestamp: created}, time.Time{}, false},
+		{"no done-intent", nil, created, false},
+	}
+	for _, tc := range cases {
+		if got := doneIntentPredatesSession(tc.intent, tc.created); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestShouldNotifyMayorSlotOpenLiveSessionOnly(t *testing.T) {
 	prev := slotOpenRecoveryCheck
 	t.Cleanup(func() { slotOpenRecoveryCheck = prev })
