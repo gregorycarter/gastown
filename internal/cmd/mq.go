@@ -27,6 +27,7 @@ var (
 	mqSubmitNoCleanup bool
 	mqSubmitSkipDeps  bool
 	mqSubmitResubmit  bool
+	mqSubmitPartial   bool
 
 	// Retry flags
 	mqRetryNow bool
@@ -106,12 +107,19 @@ Polecat auto-cleanup:
   Use --no-cleanup to disable this behavior (e.g., if you want to submit
   multiple MRs or continue working).
 
+Partial submissions:
+  --partial marks the MR as a prerequisite slice of the source issue. When it
+  lands, post-merge closes the MR but keeps the source open (in_progress and
+  hooked) and removes only this MR's awaiting-merge label. The final MR for the
+  source (for example from gt done) closes it as usual.
+
 Examples:
   gt mq submit                           # Auto-detect everything + auto-cleanup
   gt mq submit --issue gp-abc            # Explicit issue
   gt mq submit --epic gt-xyz             # Target integration branch explicitly
   gt mq submit --priority 0              # Override priority (P0)
-  gt mq submit --no-cleanup              # Submit without auto-cleanup`,
+  gt mq submit --no-cleanup              # Submit without auto-cleanup
+  gt mq submit --issue gp-abc --no-cleanup --partial  # Prerequisite MR; source stays open`,
 	RunE: runMqSubmit,
 }
 
@@ -364,6 +372,7 @@ func init() {
 	mqSubmitCmd.Flags().BoolVar(&mqSubmitNoCleanup, "no-cleanup", false, "Don't auto-cleanup after submit (for polecats)")
 	mqSubmitCmd.Flags().BoolVar(&mqSubmitSkipDeps, "skip-deps", false, "Skip molecule step dependency check")
 	mqSubmitCmd.Flags().BoolVar(&mqSubmitResubmit, "resubmit", false, "Resubmit after a fix (skips dependency check)")
+	mqSubmitCmd.Flags().BoolVar(&mqSubmitPartial, "partial", false, "Prerequisite MR: landing it must not close the source issue (more work follows)")
 
 	// Retry flags
 	mqRetryCmd.Flags().BoolVar(&mqRetryNow, "now", false, "Immediately process instead of waiting for refinery loop")
@@ -598,7 +607,9 @@ func runMQPostMerge(_ *cobra.Command, args []string) error {
 	if result.MRClosed {
 		fmt.Printf("  %s MR closed (merged)\n", style.Success.Render("✓"))
 	}
-	if result.SourceIssueClosed {
+	if result.SourceIssueKeptOpen {
+		fmt.Printf("  %s Source kept open (partial submission): %s\n", style.Success.Render("✓"), result.SourceIssueID)
+	} else if result.SourceIssueClosed {
 		fmt.Printf("  %s Source issue closed: %s\n", style.Success.Render("✓"), result.SourceIssueID)
 	} else if result.SourceIssueNotFound {
 		fmt.Printf("  %s Source issue: %s %s\n", style.Dim.Render("○"), result.SourceIssueID, style.Dim.Render("(already closed or not found)"))

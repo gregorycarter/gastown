@@ -15,12 +15,16 @@ type mergedWorkBeadCloseRequest struct {
 	SourceIssue string
 	AgentBead   string
 	MergeCommit string
+	// Partial: the MR is a prerequisite slice (gt mq submit --partial); more
+	// work on the source follows, so the source must stay open.
+	Partial bool
 }
 
 type mergedWorkBeadCloseResult struct {
 	WorkBeadID string
 	Closed     bool
 	NotFound   bool
+	KeptOpen   bool // partial MR: source left open, only its awaiting-merge:<mr> dropped
 }
 
 type workBeadCloser interface {
@@ -73,6 +77,26 @@ func closeMergedWorkBead(work workBeadCloser, agent issueReader, out io.Writer, 
 	if beads.IssueStatus(strings.TrimSpace(issue.Status)).IsTerminal() {
 		logf("[Refinery] Work bead already closed: %s\n", workBeadID)
 		result.Closed = true
+		return result
+	}
+	if req.Partial {
+		// A partial submission landed one prerequisite slice of the source
+		// (kasb-6awkx: gtu9d9 and nt25k3 closed it and stranded the rest).
+		// Leave status, assignee and hook alone; release only this MR's hold.
+		if updater, ok := work.(workBeadLabelUpdater); ok && req.MRID != "" {
+			own := beads.AwaitingMergeLabel(req.MRID)
+			for _, label := range beads.AwaitingMergeLabels(issue) {
+				if label != own {
+					continue
+				}
+				if err := updater.Update(workBeadID, beads.UpdateOptions{RemoveLabels: []string{own}}); err != nil {
+					logf("[Refinery] Warning: could not clear %s on %s: %v\n", own, workBeadID, err)
+				}
+				break
+			}
+		}
+		logf("[Refinery] Source kept open (partial submission): %s\n", workBeadID)
+		result.KeptOpen = true
 		return result
 	}
 	if reason := refineryMergedWorkBeadCloseBlockReason(issue); reason != "" {

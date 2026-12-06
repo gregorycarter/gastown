@@ -217,14 +217,7 @@ func runMqSubmit(cmd *cobra.Command, args []string) error {
 
 	// Build MR bead title and description
 	title := fmt.Sprintf("Merge: %s", issueID)
-	description := fmt.Sprintf("branch: %s\ntarget: %s\nsource_issue: %s\nrig: %s",
-		branch, target, issueID, rigName)
-	if commitSHA != "" {
-		description += fmt.Sprintf("\ncommit_sha: %s", commitSHA)
-	}
-	if worker != "" {
-		description += fmt.Sprintf("\nworker: %s", worker)
-	}
+	description := mqSubmitDescription(branch, target, issueID, rigName, commitSHA, worker, mqSubmitPartial)
 
 	// SHA-keyed rejection memory (hq-tx4md): refuse a resubmission of the exact
 	// commit the merge gate already refused, and clear the record when the head
@@ -258,6 +251,15 @@ func runMqSubmit(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("existing merge request validation failed: %w", err)
 		}
 		mrIssue = existingMR
+		// A --partial resubmission of an existing MR must still mark it partial,
+		// or its landing would close the source.
+		if fields := beads.ParseMRFields(existingMR); mqSubmitPartial && fields != nil && !fields.Partial {
+			fields.Partial = true
+			desc := beads.SetMRFields(existingMR, fields)
+			if err := bd.Update(existingMR.ID, beads.UpdateOptions{Description: &desc}); err != nil {
+				return fmt.Errorf("marking existing MR %s partial: %w", existingMR.ID, err)
+			}
+		}
 		fmt.Printf("%s MR already exists (idempotent)\n", style.Bold.Render("✓"))
 	} else {
 		// Create MR bead (ephemeral wisp - will be cleaned up after merge)
@@ -325,6 +327,23 @@ func runMqSubmit(cmd *cobra.Command, args []string) error {
 	}
 
 	return nil
+}
+
+// mqSubmitDescription builds the MR bead's field block. partial records a
+// prerequisite submission (--partial) whose landing must not close the source.
+func mqSubmitDescription(branch, target, issueID, rigName, commitSHA, worker string, partial bool) string {
+	description := fmt.Sprintf("branch: %s\ntarget: %s\nsource_issue: %s\nrig: %s",
+		branch, target, issueID, rigName)
+	if commitSHA != "" {
+		description += fmt.Sprintf("\ncommit_sha: %s", commitSHA)
+	}
+	if worker != "" {
+		description += fmt.Sprintf("\nworker: %s", worker)
+	}
+	if partial {
+		description += "\npartial: true"
+	}
+	return description
 }
 
 func resolveMQSubmitCommitSHA(g *git.Git, branch string) (string, error) {

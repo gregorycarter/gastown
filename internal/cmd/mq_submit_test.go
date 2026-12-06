@@ -211,3 +211,21 @@ func TestValidateMoleculePrereqs(t *testing.T) {
 		})
 	}
 }
+
+// kasb-6awkx: --partial is recorded on the MR as a field the refinery parses,
+// and an ordinary submission's description is unchanged.
+func TestMQSubmitDescriptionRecordsPartial(t *testing.T) {
+	plain := mqSubmitDescription("polecat/pipboy/kasb-6awkx+x", "main", "kasb-6awkx", "kasb_core", "abc123", "pipboy", false)
+	want := "branch: polecat/pipboy/kasb-6awkx+x\ntarget: main\nsource_issue: kasb-6awkx\nrig: kasb_core\ncommit_sha: abc123\nworker: pipboy"
+	if plain != want {
+		t.Fatalf("non-partial description changed:\n%s\nwant:\n%s", plain, want)
+	}
+	partial := mqSubmitDescription("polecat/pipboy/kasb-6awkx+x", "main", "kasb-6awkx", "kasb_core", "abc123", "pipboy", true)
+	fields := beads.ParseMRFields(&beads.Issue{Description: partial})
+	if fields == nil || !fields.Partial || fields.SourceIssue != "kasb-6awkx" {
+		t.Fatalf("partial description %q parsed as %+v", partial, fields)
+	}
+	if mqSubmitCmd.Flags().Lookup("partial") == nil {
+		t.Fatal("gt mq submit has no --partial flag")
+	}
+}

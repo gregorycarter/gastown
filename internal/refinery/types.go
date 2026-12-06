@@ -43,6 +43,10 @@ type MergeRequest struct {
 	// MergeCommit is the SHA that was pushed to the target branch after merge.
 	MergeCommit string `json:"merge_commit,omitempty"`
 
+	// Partial marks a prerequisite submission (gt mq submit --partial). Its
+	// landing closes the MR but keeps the source issue open.
+	Partial bool `json:"partial,omitempty"`
+
 	// CreatedAt is when the MR was queued.
 	CreatedAt time.Time `json:"created_at"`
 

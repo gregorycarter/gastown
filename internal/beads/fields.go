@@ -645,6 +645,10 @@ type MRFields struct {
 	PreVerified     bool   // Polecat ran full gates after rebasing onto target
 	PreVerifiedAt   string // ISO 8601 timestamp when verification completed
 	PreVerifiedBase string // Target branch SHA at verification time
+
+	// Partial marks a prerequisite submission (gt mq submit --partial): more
+	// work on the source follows, so landing it must not close the source.
+	Partial bool
 }
 
 // ParseMRFields extracts structured merge-request fields from an issue's description.
@@ -739,6 +743,9 @@ func ParseMRFields(issue *Issue) *MRFields {
 		case "pre_verified_base", "pre-verified-base", "preverifiedbase":
 			fields.PreVerifiedBase = value
 			hasFields = true
+		case "partial":
+			fields.Partial = strings.ToLower(value) == "true"
+			hasFields = true
 		}
 	}
 
@@ -821,6 +828,9 @@ func FormatMRFields(fields *MRFields) string {
 	if fields.PreVerifiedBase != "" {
 		lines = append(lines, "pre_verified_base: "+fields.PreVerifiedBase)
 	}
+	if fields.Partial {
+		lines = append(lines, "partial: true")
+	}
 
 	return strings.Join(lines, "\n")
 }
@@ -885,6 +895,7 @@ func SetMRFields(issue *Issue, fields *MRFields) string {
 		"pre_verified_base": true,
 		"pre-verified-base": true,
 		"preverifiedbase":   true,
+		"partial":           true,
 	}
 
 	// Collect non-MR lines from existing description

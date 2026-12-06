@@ -558,6 +558,7 @@ func (m *Manager) issueToMR(issue *beads.Issue) *MergeRequest {
 		PRURL:        fields.PRURL,
 		PRNumber:     fields.PRNumber,
 		MergeCommit:  fields.MergeCommit,
+		Partial:      fields.Partial,
 		Status:       mrStatusFromIssue(issue),
 		CloseReason:  CloseReason(fields.CloseReason),
 		CreatedAt:    parseTime(issue.CreatedAt),
@@ -771,6 +772,7 @@ type PostMergeResult struct {
 	SourceIssueClosed   bool
 	SourceIssueID       string
 	SourceIssueNotFound bool // true if source issue doesn't exist (already closed or invalid)
+	SourceIssueKeptOpen bool // partial MR: the source stays open for the rest of its work
 }
 
 // PostMerge performs post-merge cleanup for a successfully merged MR.
@@ -858,10 +860,12 @@ func (m *Manager) postMergeMR(b *beads.Beads, mr *MergeRequest) (*PostMergeResul
 		Target:      mr.TargetBranch,
 		SourceIssue: workBeadID,
 		MergeCommit: mr.MergeCommit,
+		Partial:     mr.Partial,
 	})
 	result.SourceIssueID = sourceResult.WorkBeadID
 	result.SourceIssueClosed = sourceResult.Closed
 	result.SourceIssueNotFound = sourceResult.NotFound
+	result.SourceIssueKeptOpen = sourceResult.KeptOpen
 
 	// kasb-6hnw9: the branch landed, so the witness's cleanup wisps for it are
 	// done. Nothing else closes them (the MERGED-mail path is formula-only and a

@@ -227,6 +227,9 @@ type MRInfo struct {
 	PreVerifiedAt   time.Time // When verification completed
 	PreVerifiedBase string    // Target branch SHA at verification time
 
+	// Partial: prerequisite submission; landing it keeps the source open.
+	Partial bool
+
 	// Raw data for agent-side queue health analysis (ZFC: agent decides, Go transports)
 	UpdatedAt          time.Time // When the MR was last updated
 	Assignee           string    // Who claimed this MR (empty = unclaimed)
@@ -1388,6 +1391,7 @@ func (e *Engineer) HandleMRInfoSuccess(mr *MRInfo, result ProcessResult) bool {
 		Target:      mr.Target,
 		SourceIssue: workBeadID,
 		MergeCommit: result.MergeCommit,
+		Partial:     mr.Partial,
 	})
 
 	// 1.2. Close conflict-resolution tasks that this land has made moot (hq-jnap).
@@ -1734,6 +1738,7 @@ func mergeRequestFromMRInfo(mr *MRInfo) *MergeRequest {
 		CommitSHA:    mr.CommitSHA,
 		PRURL:        mr.PRURL,
 		PRNumber:     mr.PRNumber,
+		Partial:      mr.Partial,
 	}
 }
 
@@ -2054,6 +2059,7 @@ func issueToMRInfo(issue *beads.Issue, fields *beads.MRFields) *MRInfo {
 		PreVerified:     fields.PreVerified,
 		PreVerifiedAt:   preVerifiedAt,
 		PreVerifiedBase: fields.PreVerifiedBase,
+		Partial:         fields.Partial,
 		CreatedAt:       createdAt,
 		UpdatedAt:       updatedAt,
 		Assignee:        issue.Assignee,
