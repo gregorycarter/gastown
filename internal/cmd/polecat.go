@@ -519,7 +519,7 @@ func runPolecatList(cmd *cobra.Command, args []string) error {
 			fieldsByName[name] = parsePolecatAgentFields(agents[polecatBeadIDForRig(r, r.Name, name)])
 		}
 		listTown, _ := workspace.FindFromCwd()
-		mrVerdicts := assessListActiveMRs(newListActiveMRAssessor(bd, listTown, r.Path, r.Name), r.Path, r.Name, polecatNames, fieldsByName)
+		mrVerdicts := assessListActiveMRs(newListActiveMRAssessor(bd, listTown, r.Path, r.Name, true), r.Path, r.Name, polecatNames, fieldsByName)
 
 		// Track known polecat names from filesystem for zombie detection
 		knownNames := make(map[string]bool)

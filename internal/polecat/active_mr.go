@@ -83,6 +83,16 @@ type ActiveMRInput struct {
 	// SourceMRs lists the source's live MRs. Nil uses the reader when it
 	// implements SourceMRLister.
 	SourceMRs SourceMRLister
+
+	// Quiet suppresses the "releasing" log lines: read-only views (list,
+	// capacity) assess speculatively and must not report a release.
+	Quiet bool
+}
+
+func (in ActiveMRInput) logf(format string, args ...any) {
+	if !in.Quiet {
+		log.Printf(format, args...)
+	}
 }
 
 // ActiveMRAssessment is the shared active_mr classification used by recovery,
@@ -167,7 +177,7 @@ func assessStaleActiveMR(reader IssueReader, in ActiveMRInput, result ActiveMRAs
 			result.Pending = false
 			result.Reason = ""
 			result.PhantomReleased = true
-			log.Printf("polecat: releasing phantom active_mr=%s — absent from rig and town databases, completed %s ago (>%s); source %s",
+			in.logf("polecat: releasing phantom active_mr=%s — absent from rig and town databases, completed %s ago (>%s); source %s",
 				result.ActiveMR, age.Round(time.Minute), in.PhantomReleaseAfter, sourceIssueOrUnknown(sourceIssue))
 			return result
 		}
@@ -179,7 +189,7 @@ func assessStaleActiveMR(reader IssueReader, in ActiveMRInput, result ActiveMRAs
 			result.Pending = false
 			result.Reason = ""
 			result.ReassignedTo = other
-			log.Printf("polecat: releasing active_mr=%s (status=%s) — source %s was re-dispatched: %s", result.ActiveMR, mrStatus, sourceIssue, why)
+			in.logf("polecat: releasing active_mr=%s (status=%s) — source %s was re-dispatched: %s", result.ActiveMR, mrStatus, sourceIssue, why)
 			return result
 		} else if why != "" {
 			result.Reason += " " + why
@@ -188,7 +198,7 @@ func assessStaleActiveMR(reader IssueReader, in ActiveMRInput, result ActiveMRAs
 			result.Pending = false
 			result.Reason = ""
 			result.ReslungTo = to
-			log.Printf("polecat: releasing active_mr=%s (status=%s) — source %s was re-slung to %s", result.ActiveMR, mrStatus, sourceIssue, to)
+			in.logf("polecat: releasing active_mr=%s (status=%s) — source %s was re-slung to %s", result.ActiveMR, mrStatus, sourceIssue, to)
 			return result
 		} else if why != "" {
 			result.Reason += " " + why
@@ -197,7 +207,7 @@ func assessStaleActiveMR(reader IssueReader, in ActiveMRInput, result ActiveMRAs
 			result.Pending = false
 			result.Reason = ""
 			result.MissingReleased = true
-			log.Printf("polecat: releasing active_mr=%s — definitively missing, %s", result.ActiveMR, why)
+			in.logf("polecat: releasing active_mr=%s — definitively missing, %s", result.ActiveMR, why)
 			return result
 		} else if why != "" {
 			result.Reason += " " + why

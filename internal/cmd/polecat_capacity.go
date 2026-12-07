@@ -624,7 +624,8 @@ func buildPolecatCapacitySnapshot(townRoot string, classifyMRs bool) (polecatCap
 		// sling allocated new directories instead. No lookup, no release.
 		verdicts := map[string]listActiveMRVerdict{}
 		if len(lookup.Found)+len(lookup.Missing) > 0 {
-			assessor := newListActiveMRAssessor(rigBeads, townRoot, rigPath, rigName)
+			// No git here: the reuse gate re-checks git live before any reuse.
+			assessor := newListActiveMRAssessor(rigBeads, townRoot, rigPath, rigName, false)
 			assessor.lookup = func([]string) activeMRLookup { return lookup }
 			verdicts = assessListActiveMRs(assessor, rigPath, rigName, polecatNames, fieldsByName)
 		}

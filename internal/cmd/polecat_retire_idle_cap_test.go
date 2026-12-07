@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -197,5 +198,63 @@ func TestCapacityUsesSharedActiveMRVerdict(t *testing.T) {
 	applyAgentFieldsToCapacitySnapshotWithVerdict(&released, "kasb_core", "fury", fields, nil, live, true, "")
 	if released.ReusableIdle != 1 || released.PendingMR != 0 {
 		t.Fatalf("released MR not reusable: %+v", released)
+	}
+}
+
+// Review of hq-0fjoiu: list/capacity answer AssessActiveMR from two batched
+// SQL reads per rig, not one bd subprocess per lookup.
+func TestBatchIssueReaderAssessesWithTwoQueries(t *testing.T) {
+	orig := querySnapshotSQLFn
+	t.Cleanup(func() { querySnapshotSQLFn = orig })
+	queries := 0
+	querySnapshotSQLFn = func(_ *beads.Beads, q string) ([]byte, error) {
+		queries++
+		if strings.Contains(q, "gt:merge-request") {
+			return []byte(`[{"id":"kasb-wisp-ghoul","status":"open","description":"branch: polecat/ghoul/kasb-qyar.290.12+x\nsource_issue: kasb-qyar.290.12\nworker: ghoul\n"}]`), nil
+		}
+		return []byte(`[{"id":"kasb-qyar.290.12","status":"in_progress","assignee":"kasb_core/polecats/ghoul"},
+			{"id":"kasb-6v3y7","status":"closed","assignee":null}]`), nil
+	}
+	candidates := map[string]*beads.AgentFields{
+		"brahmin": {ActiveMR: "kasb-wisp-wk894", LastSourceIssue: "kasb-qyar.290.12", Branch: "polecat/brahmin/kasb-qyar.290.12+y"},
+		"fury":    {ActiveMR: "kasb-wisp-xxbp9z", LastSourceIssue: "kasb-6v3y7"},
+		"radrat":  {ActiveMR: "kasb-wisp-oadvy7", LastSourceIssue: "kasb-gone"},
+	}
+	lookup := activeMRLookup{
+		Found:   map[string]*beads.Issue{"kasb-wisp-wk894": {ID: "kasb-wisp-wk894", Status: "closed"}},
+		Missing: map[string]bool{"kasb-wisp-xxbp9z": true, "kasb-wisp-oadvy7": true},
+	}
+	r := newBatchIssueReader(nil, candidates, lookup, nil)
+	if queries != 2 {
+		t.Fatalf("queries = %d, want 2", queries)
+	}
+	assess := func(name string) polecat.ActiveMRAssessment {
+		f := candidates[name]
+		return polecat.AssessActiveMR(r, polecat.ActiveMRInput{ActiveMR: f.ActiveMR, SourceIssueHint: f.LastSourceIssue,
+			RequireGitSafe: true, GitSafe: true, Polecat: name, Assignee: "kasb_core/polecats/" + name, Branch: f.Branch, Quiet: true})
+	}
+	if got := assess("brahmin"); got.Pending || got.ReassignedTo != "kasb-wisp-ghoul" {
+		t.Fatalf("re-dispatched source: %+v", got)
+	}
+	if got := assess("fury"); got.Pending || !got.SourceTerminal {
+		t.Fatalf("terminal source: %+v", got)
+	}
+	if got := assess("radrat"); !got.Pending {
+		t.Fatalf("source absent from the snapshot must keep the hold: %+v", got)
+	}
+	if _, err := r.Show("kasb-never-read"); err == nil {
+		t.Fatal("an unread ID must be a lookup error")
+	}
+
+	// A failed live-MR read fails closed for the re-dispatch path.
+	querySnapshotSQLFn = func(_ *beads.Beads, q string) ([]byte, error) {
+		if strings.Contains(q, "gt:merge-request") {
+			return nil, errors.New("timeout")
+		}
+		return []byte(`[{"id":"kasb-qyar.290.12","status":"in_progress","assignee":"kasb_core/polecats/ghoul"}]`), nil
+	}
+	r = newBatchIssueReader(nil, map[string]*beads.AgentFields{"brahmin": candidates["brahmin"]}, lookup, nil)
+	if got := assess("brahmin"); !got.Pending {
+		t.Fatalf("live-MR read error released the hold: %+v", got)
 	}
 }

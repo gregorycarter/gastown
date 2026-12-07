@@ -1,15 +1,15 @@
 package cmd
 
 import (
+	"encoding/json"
 	"fmt"
-	"io"
-	"log"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/steveyegge/gastown/internal/beads"
+	"github.com/steveyegge/gastown/internal/git"
 	"github.com/steveyegge/gastown/internal/polecat"
 	"github.com/steveyegge/gastown/internal/workspace"
 )
@@ -359,16 +359,20 @@ type listActiveMRVerdict struct {
 	Blocker  string // otherwise, what the lookup found ("" keeps status=unknown)
 }
 
-// listActiveMRAssessor reads MRs for `gt polecat list`; tests replace it.
+// listActiveMRAssessor reads MRs for `gt polecat list` and the capacity
+// snapshot; tests replace it.
 type listActiveMRAssessor struct {
-	lookup  func(ids []string) activeMRLookup
+	lookup func(ids []string) activeMRLookup
+	// prepare, when set, is called once with the polecats whose active_mr
+	// needs a full assessment (terminal or confirmed missing), before assess.
+	prepare func(candidates map[string]*beads.AgentFields, lookup activeMRLookup)
 	assess  func(polecatName string, fields *beads.AgentFields, gitSafe bool) polecat.ActiveMRAssessment
 	gitSafe func(clonePath string) bool
 }
 
 // assessListActiveMRs classifies the rig's active_mr pointers for the list
-// path (hq-0fjoiu). One batched lookup reads every MR; only MRs it found
-// terminal or confirmed missing get the full AssessActiveMR (source bead,
+// and capacity paths (hq-0fjoiu). One batched lookup reads every MR; only MRs
+// it found terminal or confirmed missing get AssessActiveMR (source bead,
 // re-dispatch/re-sling, git safety), so open MRs cost no extra reads.
 func assessListActiveMRs(a listActiveMRAssessor, rigPath, rigName string, polecatNames []string, fieldsByName map[string]*beads.AgentFields) map[string]listActiveMRVerdict {
 	var ids []string
@@ -387,6 +391,7 @@ func assessListActiveMRs(a listActiveMRAssessor, rigPath, rigName string, poleca
 	}
 	lookup := a.lookup(ids)
 	missing := confirmedMissingMRs(ids, lookup)
+	candidates := map[string]*beads.AgentFields{}
 	for _, name := range polecatNames {
 		f := fieldsByName[name]
 		if f == nil {
@@ -404,9 +409,21 @@ func assessListActiveMRs(a listActiveMRAssessor, rigPath, rigName string, poleca
 		if found == nil && !missing[mr] {
 			continue // unread: keep status=unknown
 		}
-		// Git safety only ever adds a hold, and proving it costs an
-		// ls-remote. Assess as if safe first; read git only when that
-		// assessment would release the hold.
+		candidates[name] = f
+	}
+	if len(candidates) == 0 {
+		return out
+	}
+	if a.prepare != nil {
+		a.prepare(candidates, lookup)
+	}
+	for _, name := range polecatNames {
+		f, ok := candidates[name]
+		if !ok {
+			continue
+		}
+		// Git safety only ever adds a hold. Assess as if safe first; read
+		// git only when that assessment would release the hold.
 		assessment := a.assess(name, f, true)
 		if !assessment.Pending && !a.gitSafe(filepath.Join(rigPath, "polecats", name, rigName)) {
 			assessment = a.assess(name, f, false)
@@ -420,23 +437,175 @@ func assessListActiveMRs(a listActiveMRAssessor, rigPath, rigName string, poleca
 	return out
 }
 
-// newListActiveMRAssessor is the production assessor for one rig.
-func newListActiveMRAssessor(bd *beads.Beads, townRoot, rigPath, rigName string) listActiveMRAssessor {
-	a := listActiveMRAssessor{gitSafe: activeMRGitSafeForWorktree}
-	a.lookup = func(ids []string) activeMRLookup {
-		var onRig func(string) bool
-		if townRoot != "" {
-			onRig = mrOnRigDB(townRoot, rigPath)
+// batchIssueReader answers AssessActiveMR from per-rig batched reads instead
+// of one bd subprocess per lookup (review of hq-0fjoiu: the per-polecat path
+// held the dispatch lock for 31-145 s). IDs it never read are a lookup error,
+// so the assessment stays pending (fail closed).
+type batchIssueReader struct {
+	issues  map[string]*beads.Issue
+	missing map[string]bool
+	liveMRs []*beads.Issue
+	liveErr error
+}
+
+func (r *batchIssueReader) Show(id string) (*beads.Issue, error) {
+	id = strings.TrimSpace(id)
+	if issue, ok := r.issues[id]; ok {
+		return issue, nil
+	}
+	if r.missing[id] {
+		return nil, beads.ErrNotFound
+	}
+	return nil, fmt.Errorf("%s: not in the batched snapshot", id)
+}
+
+func (r *batchIssueReader) FindPendingMRsForIssue(issueID string) ([]*beads.Issue, error) {
+	if r.liveErr != nil {
+		return nil, r.liveErr
+	}
+	var out []*beads.Issue
+	for _, mr := range r.liveMRs {
+		if beads.MatchesMRSourceIssue(mr.Description, issueID) {
+			out = append(out, mr)
 		}
-		return lookupActiveMRs(bd, ids, onRig)
+	}
+	return out, nil
+}
+
+// querySnapshotSQLFn runs one read-only SQL query against a rig database;
+// tests replace it.
+var querySnapshotSQLFn = func(b *beads.Beads, query string) ([]byte, error) {
+	return b.Run("sql", "--json", query)
+}
+
+type snapshotRow struct {
+	ID          string  `json:"id"`
+	Status      string  `json:"status"`
+	Assignee    *string `json:"assignee"`
+	Description *string `json:"description"`
+}
+
+func querySnapshotRows(b *beads.Beads, query string) ([]snapshotRow, error) {
+	out, err := querySnapshotSQLFn(b, query)
+	if err != nil {
+		return nil, err
+	}
+	trimmed := strings.TrimSpace(string(out))
+	var rows []snapshotRow
+	if !strings.HasPrefix(trimmed, "[") || json.Unmarshal([]byte(trimmed), &rows) != nil {
+		return nil, fmt.Errorf("unreadable sql output")
+	}
+	return rows, nil
+}
+
+func (row snapshotRow) issue() *beads.Issue {
+	issue := &beads.Issue{ID: row.ID, Status: row.Status}
+	if row.Assignee != nil {
+		issue.Assignee = *row.Assignee
+	}
+	if row.Description != nil {
+		issue.Description = *row.Description
+	}
+	return issue
+}
+
+// newBatchIssueReader reads, in two SQL queries, the source beads of the
+// candidate polecats (id, status, assignee) and the rig's live merge
+// requests (open, blocked, in_progress, with descriptions). The MR statuses
+// come from the existing batched MR lookup.
+func newBatchIssueReader(b *beads.Beads, candidates map[string]*beads.AgentFields, lookup activeMRLookup, onRig func(string) bool) *batchIssueReader {
+	r := &batchIssueReader{issues: map[string]*beads.Issue{}, missing: map[string]bool{}}
+	for id, issue := range lookup.Found {
+		r.issues[id] = issue
+	}
+	for id := range lookup.Missing {
+		r.missing[id] = true
+	}
+	var sources []string
+	seen := map[string]bool{}
+	for _, f := range candidates {
+		for _, id := range []string{normalizeSnapshotID(f.LastSourceIssue), normalizeSnapshotID(f.HookBead)} {
+			if id != "" && !seen[id] && sqlSafeMRID.MatchString(id) && (onRig == nil || onRig(id)) {
+				seen[id] = true
+				sources = append(sources, id)
+			}
+		}
+	}
+	// The two reads are independent: run them side by side.
+	var wg sync.WaitGroup
+	var sourceRows, liveRows []snapshotRow
+	var sourceErr, liveErr error
+	if len(sources) > 0 {
+		quoted := make([]string, len(sources))
+		for i, id := range sources {
+			quoted[i] = "'" + id + "'"
+		}
+		in := strings.Join(quoted, ",")
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sourceRows, sourceErr = querySnapshotRows(b, "SELECT i.id, i.status, i.assignee FROM issues i WHERE i.id IN ("+in+") "+
+				"UNION ALL SELECT w.id, w.status, w.assignee FROM wisps w WHERE w.id IN ("+in+")")
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		liveRows, liveErr = querySnapshotRows(b, "SELECT w.id, w.status, w.description FROM wisps w JOIN wisp_labels l ON w.id = l.issue_id AND l.label = 'gt:merge-request' "+
+			"WHERE w.status IN ('open','blocked','in_progress') "+
+			"UNION ALL SELECT i.id, i.status, i.description FROM issues i JOIN labels l ON i.id = l.issue_id AND l.label = 'gt:merge-request' "+
+			"WHERE i.status IN ('open','blocked','in_progress')")
+	}()
+	wg.Wait()
+	if len(sources) > 0 && sourceErr == nil {
+		for _, row := range sourceRows {
+			r.issues[row.ID] = row.issue()
+		}
+		for _, id := range sources {
+			if _, ok := r.issues[id]; !ok {
+				r.missing[id] = true
+			}
+		}
+	}
+	if liveErr != nil {
+		r.liveErr = liveErr
+	} else {
+		for _, row := range liveRows {
+			r.liveMRs = append(r.liveMRs, row.issue())
+		}
+	}
+	return r
+}
+
+func normalizeSnapshotID(id string) string {
+	id = strings.TrimSpace(id)
+	if strings.EqualFold(id, "null") {
+		return ""
+	}
+	return id
+}
+
+// newListActiveMRAssessor is the production assessor for one rig. liveGit
+// selects the git check for a hold that would be released: the list path
+// checks the worktree locally (clean, no stash, HEAD equal to its origin
+// tracking ref; no network); capacity passes false and skips git, because
+// the reuse gate re-checks git live under the polecat lock before any reuse.
+func newListActiveMRAssessor(bd *beads.Beads, townRoot, rigPath, rigName string, liveGit bool) listActiveMRAssessor {
+	var onRig func(string) bool
+	if townRoot != "" {
+		onRig = mrOnRigDB(townRoot, rigPath)
+	}
+	a := listActiveMRAssessor{gitSafe: func(string) bool { return true }}
+	if liveGit {
+		a.gitSafe = activeMRLocalGitSafe
+	}
+	a.lookup = func(ids []string) activeMRLookup { return lookupActiveMRs(bd, ids, onRig) }
+	reader := &batchIssueReader{}
+	a.prepare = func(candidates map[string]*beads.AgentFields, lookup activeMRLookup) {
+		reader = newBatchIssueReader(bd, candidates, lookup, onRig)
 	}
 	a.assess = func(name string, f *beads.AgentFields, gitSafe bool) polecat.ActiveMRAssessment {
-		// The list is read-only and may assess speculatively (gitSafe=true
-		// first): AssessActiveMR's "releasing" log lines would be misleading.
-		prev := log.Writer()
-		log.SetOutput(io.Discard)
-		defer log.SetOutput(prev)
-		return polecat.AssessActiveMR(bd, polecat.ActiveMRInput{
+		return polecat.AssessActiveMR(reader, polecat.ActiveMRInput{
 			ActiveMR:        f.ActiveMR,
 			SourceIssueHint: agentSourceIssueHint("", f),
 			RequireGitSafe:  true,
@@ -446,7 +615,39 @@ func newListActiveMRAssessor(bd *beads.Beads, townRoot, rigPath, rigName string)
 			Assignee:        rigName + "/polecats/" + name,
 			Branch:          strings.TrimSpace(f.Branch),
 			HookBead:        strings.TrimSpace(f.HookBead),
+			Quiet:           true,
 		})
 	}
 	return a
+}
+
+// activeMRLocalGitSafe is activeMRGitSafeForWorktree without the network:
+// a clean worktree with no stash whose HEAD equals its origin tracking ref.
+// A read-only view may trust the tracking ref; every acting path re-checks.
+func activeMRLocalGitSafe(worktreePath string) bool {
+	g := git.NewGit(worktreePath)
+	branch, err := g.CurrentBranch()
+	if err != nil || branch == "" || branch == "HEAD" {
+		return false
+	}
+	// Not CheckUncommittedWork: its unpushed count runs ls-remote.
+	gitStatus, err := g.Status()
+	if err != nil {
+		return false
+	}
+	stashes, err := g.StashCount()
+	if err != nil || stashes > 0 {
+		return false
+	}
+	status := &git.UncommittedWorkStatus{HasUncommittedChanges: !gitStatus.Clean, UntrackedFiles: gitStatus.Untracked, UnmergedFiles: gitStatus.Unmerged}
+	status.ModifiedFiles = append(append(append([]string{}, gitStatus.Modified...), gitStatus.Added...), gitStatus.Deleted...)
+	if !status.CleanExcludingRuntime() {
+		return false
+	}
+	head, err := g.Rev("HEAD")
+	if err != nil {
+		return false
+	}
+	tracking, err := g.Rev("refs/remotes/origin/" + branch)
+	return err == nil && tracking == head
 }
