@@ -2127,6 +2127,13 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 				}
 			}
 
+			// hq-t21757: a new MR head from the same worker clears the
+			// needs-review hold the failed-preflight waiting path added, so
+			// the lander does not skip this MR. Any other needs-review stays.
+			if issueID != "" && sourceBD != nil {
+				clearWorkerWaitingNeedsReview(sourceBD, issueID, mrID, branch, commitSHA, os.Stdout)
+			}
+
 			// Success output
 			fmt.Printf("%s Work submitted to merge queue (verified)\n", style.Bold.Render("✓"))
 			fmt.Printf("  MR ID: %s\n", style.Bold.Render(mrID))

@@ -2,8 +2,12 @@ package cmd
 
 import (
 	"fmt"
+	"io"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/steveyegge/gastown/internal/beads"
 )
 
 func TestCompletedWorkerTurnRequiresSettledNativeCompletion(t *testing.T) {
@@ -59,5 +63,102 @@ func TestWaitingWorkerProtectsLiveSubprocesses(t *testing.T) {
 	}
 	if onlyWorkerRuntime([]byte(runtime), "99") {
 		t.Fatal("missing PID accepted")
+	}
+}
+
+func waitingQyar350Evidence() *waitingEvidence {
+	return &waitingEvidence{Worker: "mirelurk", Source: "kasb-qyar.350", Branch: "polecat/mirelurk/kasb-qyar.350@mx1",
+		Head: "1111111111111111111111111111111111111111", Preflight: "/r/receipt.json", Rollout: "/r/rollout.jsonl"}
+}
+
+func argsHave(args []string, want string) bool {
+	for _, a := range args {
+		if a == want {
+			return true
+		}
+	}
+	return false
+}
+
+// hq-t21757: recovery and P0 sources get the evidence note but no hold.
+func TestWaitingPreflightUpdateArgsSkipsHoldOnRecoverySources(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		source *beads.Issue
+		hold   bool
+	}{
+		{"ordinary P2", &beads.Issue{ID: "kasb-qyar.350", Priority: 2}, true},
+		{"main-recovery", &beads.Issue{ID: "kasb-qyar.350", Priority: 2, Labels: []string{"main-recovery"}}, false},
+		{"ci-train-failure", &beads.Issue{ID: "kasb-qyar.350", Priority: 1, Labels: []string{"ci-train-failure"}}, false},
+		{"P0", &beads.Issue{ID: "kasb-qyar.350", Priority: 0}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.source.Status, tc.source.Assignee = "in_progress", "kasb_core/polecats/mirelurk"
+			args := waitingPreflightUpdateArgs(tc.source, waitingQyar350Evidence())
+			if got := argsHave(args, "--add-label=needs-review"); got != tc.hold {
+				t.Fatalf("needs-review added = %v, want %v (%v)", got, tc.hold, args)
+			}
+			note := args[len(args)-1]
+			if !strings.HasPrefix(note, "--append-notes=") || !strings.Contains(note, "polecat/mirelurk/kasb-qyar.350@mx1") {
+				t.Fatalf("evidence note missing: %v", args)
+			}
+			if got := strings.Contains(note, waitingPreflightMarker); got != tc.hold {
+				t.Fatalf("marker present = %v, want %v", got, tc.hold)
+			}
+			if !argsHave(args, "--if-status=in_progress") || !argsHave(args, "--if-assignee=kasb_core/polecats/mirelurk") {
+				t.Fatalf("guards missing: %v", args)
+			}
+		})
+	}
+}
+
+type fakeWaitingReviewBeads struct {
+	issue    *beads.Issue
+	removed  []string
+	comments []string
+}
+
+func (f *fakeWaitingReviewBeads) Show(string) (*beads.Issue, error) { return f.issue, nil }
+func (f *fakeWaitingReviewBeads) Update(_ string, opts beads.UpdateOptions) error {
+	f.removed = append(f.removed, opts.RemoveLabels...)
+	return nil
+}
+func (f *fakeWaitingReviewBeads) AddComment(_ string, c string) error {
+	f.comments = append(f.comments, c)
+	return nil
+}
+
+func waitingNote() string {
+	args := waitingPreflightUpdateArgs(&beads.Issue{ID: "kasb-qyar.350", Priority: 2}, waitingQyar350Evidence())
+	return strings.TrimPrefix(args[len(args)-1], "--append-notes=")
+}
+
+func TestClearWorkerWaitingNeedsReview(t *testing.T) {
+	const newHead = "2222222222222222222222222222222222222222"
+	const branch = "polecat/mirelurk/kasb-qyar.350@mx2"
+	for _, tc := range []struct {
+		name, notes, branch, head string
+		labels                    []string
+		want                      bool
+	}{
+		{"same worker new head removes the waiting hold", "earlier\n" + waitingNote(), branch, newHead, []string{"needs-review"}, true},
+		{"needs-review added by someone else stays", "Mayor: hold for design review", branch, newHead, []string{"needs-review"}, false},
+		{"another worker's submission leaves it", waitingNote(), "polecat/nux/kasb-qyar.350@mx3", newHead, []string{"needs-review"}, false},
+		{"same failed head leaves it", waitingNote(), branch, waitingQyar350Evidence().Head, []string{"needs-review"}, false},
+		{"no label, nothing to do", waitingNote(), branch, newHead, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bd := &fakeWaitingReviewBeads{issue: &beads.Issue{ID: "kasb-qyar.350", Notes: tc.notes, Labels: tc.labels}}
+			got := clearWorkerWaitingNeedsReview(bd, "kasb-qyar.350", "kasb-wisp-u87hwq", tc.branch, tc.head, io.Discard)
+			if got != tc.want {
+				t.Fatalf("removed = %v, want %v", got, tc.want)
+			}
+			if tc.want && (len(bd.removed) != 1 || bd.removed[0] != "needs-review" || len(bd.comments) != 1) {
+				t.Fatalf("removed=%v comments=%v", bd.removed, bd.comments)
+			}
+			if !tc.want && len(bd.removed) != 0 {
+				t.Fatalf("label touched: %v", bd.removed)
+			}
+		})
 	}
 }

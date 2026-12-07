@@ -355,8 +355,7 @@ func reconcileWaitingWorkers(town string, dry bool, rigs ...string) ([]waitingEv
 				root := filepath.Join(town, rigName, "polecats", evidence.Worker, rigName)
 				// A failed preflight is an explicit hold, not permission to resling the
 				// same completed prerequisites. Retain exact evidence for disposition.
-				note := fmt.Sprintf("Completed worker turn waiting after failed preflight. Preserved branch %s at %s. Proof: %s; runtime: %s. Resolve failure and remove needs-review before recovery.", evidence.Branch, evidence.Head, evidence.Preflight, evidence.Rollout)
-				if err = BdCmd("update", source.ID, "--if-status="+fresh.Status, "--if-assignee="+fresh.Assignee, "--add-label=needs-review", "--append-notes="+note).Dir(root).WithBeadsDir(beads.ResolveBeadsDir(filepath.Join(town, rigName))).WithAutoCommit().Run(); err != nil {
+				if err = BdCmd(waitingPreflightUpdateArgs(fresh, evidence)...).Dir(root).WithBeadsDir(beads.ResolveBeadsDir(filepath.Join(town, rigName))).WithAutoCommit().Run(); err != nil {
 					return
 				}
 				if err = checkpointBlockedDone(town, root, fresh.Assignee, source.ID, evidence.Branch, ExitDeferred); err != nil {
@@ -380,6 +379,108 @@ func reconcileWaitingWorkers(town string, dry bool, rigs ...string) ([]waitingEv
 		}
 	}
 	return result, nil
+}
+
+// waitingPreflightMarker starts the note the failed-preflight path appends
+// when it adds needs-review. gt done keys on it to remove only that label
+// (hq-t21757); any other needs-review is left alone.
+const waitingPreflightMarker = "Completed worker turn waiting after failed preflight."
+
+// waitingHoldExempt reports whether a source must not get the worker-waiting
+// needs-review hold. hq-t21757: the hold stayed after the worker recovered and
+// the lander skipped a P0 main-recovery source's next MR for ~11 minutes.
+func waitingHoldExempt(source *beads.Issue) bool {
+	if source == nil {
+		return false
+	}
+	return source.Priority == 0 || beads.HasLabel(source, "main-recovery") || beads.HasLabel(source, "ci-train-failure")
+}
+
+// waitingPreflightUpdateArgs returns the bd update that records a worker turn
+// that ended waiting after a failed preflight. Recovery and P0 sources get the
+// evidence note without the needs-review hold (and without the marker, so gt
+// done never removes a needs-review someone else added to them).
+func waitingPreflightUpdateArgs(fresh *beads.Issue, evidence *waitingEvidence) []string {
+	args := []string{"update", fresh.ID, "--if-status=" + fresh.Status, "--if-assignee=" + fresh.Assignee}
+	if waitingHoldExempt(fresh) {
+		note := fmt.Sprintf("Worker turn ended waiting after a failed preflight on a recovery source (main-recovery, ci-train-failure or P0); needs-review not added so the next MR is not held. Preserved branch %s at %s. Proof: %s; runtime: %s.", evidence.Branch, evidence.Head, evidence.Preflight, evidence.Rollout)
+		return append(args, "--append-notes="+note)
+	}
+	note := fmt.Sprintf("%s Preserved branch %s at %s. Proof: %s; runtime: %s. Resolve failure and remove needs-review before recovery.", waitingPreflightMarker, evidence.Branch, evidence.Head, evidence.Preflight, evidence.Rollout)
+	return append(args, "--add-label=needs-review", "--append-notes="+note)
+}
+
+// workerWaitingReviewBeads is the beads surface clearWorkerWaitingNeedsReview
+// needs. *beads.Beads satisfies it.
+type workerWaitingReviewBeads interface {
+	Show(id string) (*beads.Issue, error)
+	Update(id string, opts beads.UpdateOptions) error
+	AddComment(id, comment string) error
+}
+
+// waitingPreservedHead returns the branch and head recorded by the last
+// worker-waiting note in notes.
+func waitingPreservedHead(notes string) (branch, head string) {
+	i := strings.LastIndex(notes, waitingPreflightMarker)
+	if i < 0 {
+		return "", ""
+	}
+	rest := notes[i+len(waitingPreflightMarker):]
+	rest, ok := strings.CutPrefix(strings.TrimSpace(rest), "Preserved branch ")
+	if !ok {
+		return "", ""
+	}
+	branch, rest, ok = strings.Cut(rest, " at ")
+	if !ok {
+		return "", ""
+	}
+	head, _, _ = strings.Cut(rest, ".")
+	return strings.TrimSpace(branch), strings.TrimSpace(head)
+}
+
+// branchWorker returns the worker segment of a polecat/<worker>/... branch.
+func branchWorker(branch string) string {
+	parts := strings.SplitN(branch, "/", 3)
+	if len(parts) < 3 || parts[0] != "polecat" {
+		return ""
+	}
+	return parts[1]
+}
+
+// clearWorkerWaitingNeedsReview removes the needs-review label the
+// failed-preflight worker-waiting path added to sourceID once the same worker
+// submits a new MR head for it (hq-t21757). It acts only when the source's
+// notes carry that path's marker, the preserved branch belongs to the same
+// worker as branch, and newHead differs from the preserved head; any other
+// needs-review is left alone. Returns true when the label was removed.
+func clearWorkerWaitingNeedsReview(bd workerWaitingReviewBeads, sourceID, mrID, branch, newHead string, out io.Writer) bool {
+	if bd == nil || sourceID == "" || mrID == "" {
+		return false
+	}
+	source, err := bd.Show(sourceID)
+	if err != nil || source == nil || !beads.HasLabel(source, "needs-review") {
+		return false
+	}
+	preservedBranch, preservedHead := waitingPreservedHead(source.Notes)
+	if preservedBranch == "" {
+		return false
+	}
+	if worker := branchWorker(branch); worker == "" || worker != branchWorker(preservedBranch) {
+		return false
+	}
+	if newHead == "" || newHead == preservedHead {
+		return false
+	}
+	if err := bd.Update(sourceID, beads.UpdateOptions{RemoveLabels: []string{"needs-review"}}); err != nil {
+		fmt.Fprintf(out, "  Warning: could not remove worker-waiting needs-review from %s: %v\n", sourceID, err)
+		return false
+	}
+	comment := fmt.Sprintf("gt done: removed needs-review added by the worker-waiting failed-preflight path (head %s); the same worker submitted MR %s at new head %s.", shortHead(preservedHead), mrID, shortHead(newHead))
+	if err := bd.AddComment(sourceID, comment); err != nil {
+		fmt.Fprintf(out, "  Warning: could not comment on %s: %v\n", sourceID, err)
+	}
+	fmt.Fprintf(out, "  ○ Removed worker-waiting needs-review from %s (new MR %s)\n", sourceID, mrID)
+	return true
 }
 
 func init() {
