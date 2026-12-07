@@ -13,6 +13,7 @@ import (
 // for a pending merge request. *beads.Beads satisfies it.
 type awaitingMergeBeads interface {
 	FindPendingMRsForIssue(issueID string) ([]*beads.Issue, error)
+	Show(id string) (*beads.Issue, error)
 	Update(id string, opts beads.UpdateOptions) error
 }
 
@@ -59,6 +60,19 @@ func decideMRHold(bd awaitingMergeBeads, closeOnMerge bool, exitType, hookedBead
 		}
 	}
 
+	// hq-bjkbe4: the MR this gt done just created or resumed is read
+	// directly. The lander can move it open -> blocked (first-seen staging
+	// hold) within seconds of creation, and a per-status listing taken across
+	// that transition missed it, so the source was closed as "no pending MR".
+	// Only a closed MR, an MR for another source (a stale active_mr) or a
+	// failed lookup falls back to the listing below.
+	if preferMRID != "" {
+		if mr, err := bd.Show(preferMRID); err == nil && mr != nil && !isTerminalMRStatus(mr.Status) &&
+			beads.MatchesMRSourceIssue(mr.Description, hookedBeadID) {
+			return mrHoldDecision{Hold: true, MRID: mr.ID, Reason: mr.Status + " MR " + mr.ID + " (submitted by this gt done)"}
+		}
+	}
+
 	// kasb-juddf: any non-terminal MR holds the source. A blocked MR
 	// (needs-repair, needs-rebase, MR hold) is still pending; closing the
 	// source here strands it, because the repair sweep skips closed sources.
@@ -86,6 +100,16 @@ func decideMRHold(bd awaitingMergeBeads, closeOnMerge bool, exitType, hookedBead
 	return mrHoldDecision{Hold: true, MRID: mr.ID, Reason: mr.Status + " MR " + mr.ID}
 }
 
+// isTerminalMRStatus reports whether an MR bead status means the MR no
+// longer owns its source.
+func isTerminalMRStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "closed", "tombstone":
+		return true
+	}
+	return false
+}
+
 // holdSourceForMerge parks the source bead in in_progress with no assignee and
 // an awaiting-merge:<mr> label. in_progress keeps it out of `bd ready` and out
 // of the capacity scheduler's status=="open" readiness test, so nothing
@@ -109,20 +133,32 @@ func holdSourceForMerge(bd awaitingMergeBeads, hookedBeadID string, hookedBead *
 
 // applyMRHoldOrClose is the single decision point gt done uses in place of an
 // unconditional Close. It returns true when the bead was held (caller must not
-// close it).
-func applyMRHoldOrClose(bd awaitingMergeBeads, townRoot, exitType, hookedBeadID string, hookedBead *beads.Issue, preferMRID string) bool {
+// close it). When it returns false, reason is the decision reason, which the
+// caller records on the close (hq-bjkbe4: a reasonless close left no audit of
+// why gt done thought no MR was pending).
+func applyMRHoldOrClose(bd awaitingMergeBeads, townRoot, exitType, hookedBeadID string, hookedBead *beads.Issue, preferMRID string) (held bool, reason string) {
 	decision := decideMRHold(bd, config.CloseOnMergeEnabledForTown(townRoot), exitType, hookedBeadID, hookedBead, preferMRID)
 	if !decision.Hold {
 		fmt.Fprintf(os.Stderr, "Closing source bead %s on done (%s)\n", hookedBeadID, decision.Reason)
-		return false
+		return false, decision.Reason
 	}
 	if err := holdSourceForMerge(bd, hookedBeadID, hookedBead, decision.MRID); err != nil {
 		// Non-fatal, but loud: falling through to the close would resurrect the
 		// exact bug this replaces, so leave the bead as-is for the Witness.
 		fmt.Fprintf(os.Stderr, "Warning: couldn't hold source bead %s for MR %s: %v\n", hookedBeadID, decision.MRID, err)
-		return true
+		return true, decision.Reason
 	}
 	fmt.Fprintf(os.Stderr, "Source bead %s held open (in_progress, %s) until %s lands\n",
 		hookedBeadID, beads.AwaitingMergeLabel(decision.MRID), decision.MRID)
-	return true
+	return true, decision.Reason
+}
+
+// doneSourceCloseReason is the close reason gt done records when it closes the
+// source instead of holding it for an MR.
+func doneSourceCloseReason(exitType, decisionReason string) string {
+	reason := "gt done " + strings.ToLower(exitType)
+	if decisionReason != "" {
+		reason += ": " + decisionReason
+	}
+	return reason
 }

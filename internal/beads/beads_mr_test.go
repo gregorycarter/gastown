@@ -519,6 +519,59 @@ esac
 	}
 }
 
+// hq-bjkbe4: the lander moved kasb-wisp-ctn8f6 open -> blocked after the
+// "blocked" query ran and before the "open" query ran, so one pass over the
+// per-status listings saw it in neither. The empty result must be re-read.
+func TestFindPendingMRsForIssueSurvivesStatusFlipBetweenQueries(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses Unix shell script mock for bd")
+	}
+	ResetBdAllowStaleCacheForTest()
+	t.Cleanup(ResetBdAllowStaleCacheForTest)
+	desc := `branch: polecat/brahmin/kasb-uj5wh@abc\ntarget: main\nsource_issue: kasb-uj5wh\nrig: kasb_core\n`
+	row := func(status string) string {
+		return `{"id":"kasb-wisp-ctn8f6","title":"Merge: kasb-uj5wh","description":"` + desc + `","status":"` + status + `","priority":0,"assignee":"","created_at":"2026-12-07T06:50:10Z","updated_at":"2026-12-07T06:50:24Z","created_by":"tester","labels_csv":"gt:merge-request"}`
+	}
+	shown := `{"id":"kasb-wisp-ctn8f6","title":"Merge: kasb-uj5wh","description":"` + desc + `","status":"blocked","priority":0,"created_at":"2026-12-07T06:50:10Z","updated_at":"2026-12-07T06:50:24Z","ephemeral":true,"labels":["gt:merge-request"]}`
+	stateDir := t.TempDir()
+	flipped := filepath.Join(stateDir, "flipped")
+	// The MR is open until the first "blocked" query has answered; from then on
+	// it is blocked.
+	script := `#!/bin/sh
+if [ "${1:-}" = "--allow-stale" ]; then
+  if [ "${2:-}" = "version" ]; then echo "Error: unknown flag: --allow-stale" >&2; exit 0; fi
+  shift
+fi
+case "${1:-}" in
+  sql)
+    case "$*" in
+      *"w.status = 'blocked'"*)
+        if [ -f '` + flipped + `' ]; then printf '%s\n' '[` + row("blocked") + `]'; else touch '` + flipped + `'; printf '%s\n' '[]'; fi ;;
+      *"w.status = 'open'"*)
+        if [ -f '` + flipped + `' ]; then printf '%s\n' '[]'; else printf '%s\n' '[` + row("open") + `]'; fi ;;
+      *) printf '%s\n' '[]' ;;
+    esac
+    exit 0 ;;
+  show) printf '%s\n' '[` + shown + `]'; exit 0 ;;
+  *) printf '%s\n' '[]'; exit 0 ;;
+esac
+`
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "bd"), []byte(script), 0755); err != nil {
+		t.Fatalf("write bd stub: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	b := New(t.TempDir())
+	pending, err := b.FindPendingMRsForIssue("kasb-uj5wh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0].ID != "kasb-wisp-ctn8f6" {
+		t.Fatalf("FindPendingMRsForIssue = %+v, want kasb-wisp-ctn8f6 despite the open -> blocked flip", pending)
+	}
+}
+
 func TestNormalizeSQLMetadata(t *testing.T) {
 	cases := map[string]string{
 		`null`:                      "",

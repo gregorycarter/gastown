@@ -116,7 +116,21 @@ func (b *Beads) FindOpenMRsForIssue(issueID string) ([]*Issue, error) {
 // kasb-juddf: a blocked MR (needs-repair, needs-rebase or an MR hold) still
 // owns its source bead. Counting only status=open let gt done close sources
 // whose change was not on main.
+//
+// hq-bjkbe4: the statuses are read by separate queries, so an MR that changes
+// status between them (the lander moves a new MR open -> blocked within
+// seconds) can be in none of the results. An empty result is therefore
+// re-read once before it is trusted: the second pass sees the MR in its new
+// status unless it changes status again inside the same window.
 func (b *Beads) FindPendingMRsForIssue(issueID string) ([]*Issue, error) {
+	matches, err := b.findPendingMRsForIssueOnce(issueID)
+	if err != nil || len(matches) > 0 {
+		return matches, err
+	}
+	return b.findPendingMRsForIssueOnce(issueID)
+}
+
+func (b *Beads) findPendingMRsForIssueOnce(issueID string) ([]*Issue, error) {
 	var matches []*Issue
 	seen := map[string]bool{}
 	for _, status := range []string{"blocked", "in_progress", "open"} {

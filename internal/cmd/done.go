@@ -2728,11 +2728,12 @@ func updateAgentStateOnDone(cwd, townRoot, exitType, issueID string) error {
 			if unchecked := beads.HasUncheckedCriteria(hookedBead); unchecked > 0 {
 				style.PrintWarning("hooked bead %s has %d unchecked acceptance criteria — skipping close", hookedBeadID, unchecked)
 				fmt.Fprintf(os.Stderr, "  The bead will remain open for witness/mayor review.\n")
-			} else if !applyMRHoldOrClose(hookBd, townRoot, exitType, hookedBeadID, hookedBead, doneHoldMR(agentBd, agentBeadID)) {
+			} else if held, holdReason := applyMRHoldOrClose(hookBd, townRoot, exitType, hookedBeadID, hookedBead, doneHoldMR(agentBd, agentBeadID)); !held {
 				// Submission is not completion (hq-19pxc): when an MR is in the
 				// queue applyMRHoldOrClose parks the bead instead and the
 				// Refinery's post-merge receipt is the single close point.
-				if err := hookBd.Close(hookedBeadID); err != nil {
+				// hq-bjkbe4: record why no MR held it, so the close is auditable.
+				if err := hookBd.CloseWithReason(doneSourceCloseReason(exitType, holdReason), hookedBeadID); err != nil {
 					// Non-fatal: warn but continue
 					fmt.Fprintf(os.Stderr, "Warning: couldn't close hooked bead %s: %v\n", hookedBeadID, err)
 				}

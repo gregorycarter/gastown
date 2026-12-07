@@ -10,6 +10,9 @@ import (
 type fakeAwaitingMergeBeads struct {
 	openMRs     []*beads.Issue
 	findErr     error
+	shown       map[string]*beads.Issue
+	showErr     error
+	showCalls   int
 	updates     map[string]beads.UpdateOptions
 	updateErr   error
 	updateCalls int
@@ -17,6 +20,17 @@ type fakeAwaitingMergeBeads struct {
 
 func (f *fakeAwaitingMergeBeads) FindPendingMRsForIssue(string) ([]*beads.Issue, error) {
 	return f.openMRs, f.findErr
+}
+
+func (f *fakeAwaitingMergeBeads) Show(id string) (*beads.Issue, error) {
+	f.showCalls++
+	if f.showErr != nil {
+		return nil, f.showErr
+	}
+	if issue, ok := f.shown[id]; ok {
+		return issue, nil
+	}
+	return nil, beads.ErrNotFound
 }
 
 func (f *fakeAwaitingMergeBeads) Update(id string, opts beads.UpdateOptions) error {
@@ -216,17 +230,87 @@ func TestApplyMRHoldOrCloseReturnsFalseWhenHoldFails(t *testing.T) {
 		openMRs:   []*beads.Issue{openMR("bt-wisp-tgbaa")},
 		updateErr: errors.New("dolt write failed"),
 	}
-	if held := applyMRHoldOrClose(bd, t.TempDir(), ExitCompleted, "bt-j6uu.12", hq19pxcSource(), ""); !held {
+	if held, _ := applyMRHoldOrClose(bd, t.TempDir(), ExitCompleted, "bt-j6uu.12", hq19pxcSource(), ""); !held {
 		t.Fatal("a failed hold must still suppress the close")
 	}
 }
 
 func TestApplyMRHoldOrCloseClosesWithoutMR(t *testing.T) {
 	bd := &fakeAwaitingMergeBeads{}
-	if held := applyMRHoldOrClose(bd, t.TempDir(), ExitCompleted, "bt-j6uu.12", hq19pxcSource(), ""); held {
+	held, reason := applyMRHoldOrClose(bd, t.TempDir(), ExitCompleted, "bt-j6uu.12", hq19pxcSource(), "")
+	if held {
 		t.Fatal("without an open MR gt done must still close the source bead")
+	}
+	if got := doneSourceCloseReason(ExitCompleted, reason); got != "gt done completed: no pending MR for source" {
+		t.Fatalf("close reason = %q", got)
 	}
 	if bd.updateCalls != 0 {
 		t.Fatal("no hold expected")
+	}
+}
+
+// hq-bjkbe4 topology: brahmin's gt done created kasb-wisp-ctn8f6; the lander
+// moved it open -> blocked between the per-status list queries, so the listing
+// came back empty. The MR this gt done submitted is read directly and holds.
+func hqBjkbe4MR(status string) *beads.Issue {
+	return &beads.Issue{
+		ID:          "kasb-wisp-ctn8f6",
+		Status:      status,
+		Labels:      []string{"gt:merge-request"},
+		Description: "branch: polecat/brahmin/kasb-uj5wh@abc\ntarget: main\nsource_issue: kasb-uj5wh\nrig: kasb_core\n",
+	}
+}
+
+func TestDecideMRHold_PreferredMRHoldsWhenListingMissesIt(t *testing.T) {
+	for _, status := range []string{"open", "blocked", "in_progress"} {
+		t.Run(status, func(t *testing.T) {
+			bd := &fakeAwaitingMergeBeads{shown: map[string]*beads.Issue{"kasb-wisp-ctn8f6": hqBjkbe4MR(status)}}
+			got := decideMRHold(bd, true, ExitCompleted, "kasb-uj5wh", &beads.Issue{ID: "kasb-uj5wh"}, "kasb-wisp-ctn8f6")
+			if !got.Hold || got.MRID != "kasb-wisp-ctn8f6" {
+				t.Fatalf("decision = %+v, want hold for kasb-wisp-ctn8f6", got)
+			}
+		})
+	}
+}
+
+func TestDecideMRHold_ClosedPreferredMRFallsBackToListing(t *testing.T) {
+	bd := &fakeAwaitingMergeBeads{shown: map[string]*beads.Issue{"kasb-wisp-ctn8f6": hqBjkbe4MR("closed")}}
+	got := decideMRHold(bd, true, ExitCompleted, "kasb-uj5wh", &beads.Issue{ID: "kasb-uj5wh"}, "kasb-wisp-ctn8f6")
+	if got.Hold || got.Reason != "no pending MR for source" {
+		t.Fatalf("closed preferred MR with an empty listing: %+v, want close", got)
+	}
+
+	bd.openMRs = []*beads.Issue{openMR("kasb-wisp-other")}
+	got = decideMRHold(bd, true, ExitCompleted, "kasb-uj5wh", &beads.Issue{ID: "kasb-uj5wh"}, "kasb-wisp-ctn8f6")
+	if !got.Hold || got.MRID != "kasb-wisp-other" {
+		t.Fatalf("closed preferred MR must fall back to the listing: %+v", got)
+	}
+}
+
+func TestDecideMRHold_PreferredMRLookupFailureOrOtherSourceFallsBack(t *testing.T) {
+	bd := &fakeAwaitingMergeBeads{showErr: errors.New("dolt timeout"), openMRs: []*beads.Issue{openMR("kasb-wisp-listed")}}
+	got := decideMRHold(bd, true, ExitCompleted, "kasb-uj5wh", &beads.Issue{ID: "kasb-uj5wh"}, "kasb-wisp-ctn8f6")
+	if !got.Hold || got.MRID != "kasb-wisp-listed" {
+		t.Fatalf("failed lookup must fall back to the listing: %+v", got)
+	}
+
+	// A stale active_mr naming another source's MR does not hold this one.
+	stale := hqBjkbe4MR("open")
+	stale.Description = "branch: polecat/brahmin/kasb-old@abc\ntarget: main\nsource_issue: kasb-old\nrig: kasb_core\n"
+	bd = &fakeAwaitingMergeBeads{shown: map[string]*beads.Issue{"kasb-wisp-ctn8f6": stale}}
+	got = decideMRHold(bd, true, ExitCompleted, "kasb-uj5wh", &beads.Issue{ID: "kasb-uj5wh"}, "kasb-wisp-ctn8f6")
+	if got.Hold {
+		t.Fatalf("an MR for another source must not hold this one: %+v", got)
+	}
+}
+
+func TestApplyMRHoldOrClose_HoldsPreferredMRMissedByListing(t *testing.T) {
+	bd := &fakeAwaitingMergeBeads{shown: map[string]*beads.Issue{"kasb-wisp-ctn8f6": hqBjkbe4MR("blocked")}}
+	held, _ := applyMRHoldOrClose(bd, t.TempDir(), ExitCompleted, "kasb-uj5wh", &beads.Issue{ID: "kasb-uj5wh"}, "kasb-wisp-ctn8f6")
+	if !held {
+		t.Fatal("the just-created MR must hold the source")
+	}
+	if got := bd.updates["kasb-uj5wh"].AddLabels; len(got) != 1 || got[0] != beads.AwaitingMergeLabel("kasb-wisp-ctn8f6") {
+		t.Fatalf("AddLabels = %v", got)
 	}
 }
