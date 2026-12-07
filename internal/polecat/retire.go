@@ -447,7 +447,7 @@ func (m *Manager) RetireMerged(name string, dryRun bool) (Retirement, error) {
 		delta := *r.HostFreeAfter - *r.HostFreeBefore
 		r.HostFreeDelta = &delta
 	}
-	if r.PreservedBy == "origin_branch" && r.SourceDisposition == "released" {
+	if r.PreservedBy == "origin_branch" {
 		r.SourceNote = m.noteRetiredBranchOnSource(r)
 	}
 	if err := m.resetAgentBeadForReuse(m.agentBeadID(name), "merged sandbox retired"); err != nil {
@@ -862,11 +862,12 @@ func retiredBranchMarker(branch, head string) string {
 	return "[gt-retire-branch " + branch + "@" + head + "]"
 }
 
-// noteRetiredBranchOnSource leaves one comment on a released (open,
-// unassigned, e.g. paused or held) source whose work now lives only on
-// origin, so the next worker resumes that branch instead of redoing the work
-// (review of hq-0fjoiu). Deduplicated by branch and head; a failure never
-// blocks retirement and is reported in the receipt.
+// noteRetiredBranchOnSource leaves one comment on the source of work that now
+// lives only on origin (preserved_by=origin_branch; review of hq-0fjoiu).
+// Released or re-slung source: resume from the branch instead of redoing the
+// work. Terminal source: it was closed although HEAD is not on the target, so
+// the landing should be checked. Deduplicated per (source, branch, head); a
+// failure never blocks retirement and is reported in the receipt.
 func (m *Manager) noteRetiredBranchOnSource(r Retirement) string {
 	marker := retiredBranchMarker(r.Branch, r.Head)
 	comments, err := m.beads.Comments(r.Source)
@@ -878,8 +879,12 @@ func (m *Manager) noteRetiredBranchOnSource(r Retirement) string {
 			return "present"
 		}
 	}
-	text := fmt.Sprintf("Polecat %s/%s was retired with unlanded work preserved on origin: branch %s at %s. Resume from that branch rather than starting over. %s",
-		r.Rig, r.Worker, r.Branch, r.Head, marker)
+	text := fmt.Sprintf("Polecat %s/%s was retired; its work is preserved at origin/%s @%s. Resume from it rather than starting over.",
+		r.Rig, r.Worker, r.Branch, r.Head)
+	if r.SourceDisposition == "terminal" {
+		text += fmt.Sprintf(" This bead is closed but HEAD is not on %s; check the landing.", r.Target)
+	}
+	text += " " + marker
 	if err := m.beads.AddComment(r.Source, text); err != nil {
 		return "failed: " + err.Error()
 	}
