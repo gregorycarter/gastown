@@ -471,6 +471,7 @@ func retireSandboxFiles(repo *git.Git, clone, parent, archive string) error {
 	evidence := filepath.Join(clone, ".delivery")
 	saved := filepath.Join(archive, "delivery")
 	moved, copied := false, false
+	var manifest map[string]evidenceEntry
 	if info, err := os.Lstat(evidence); err == nil {
 		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("delivery evidence is not a real directory")
@@ -483,7 +484,8 @@ func retireSandboxFiles(repo *git.Git, clone, parent, archive string) error {
 			// verify; WorktreeRemove then drops the source with the checkout.
 			// On any failure only the partial COPY is removed: the source and the
 			// worktree stay exactly as they were.
-			if copyErr := copyDeliveryEvidence(evidence, saved); copyErr != nil {
+			var copyErr error
+			if manifest, copyErr = copyDeliveryEvidence(evidence, saved); copyErr != nil {
 				if rmErr := removeCopiedEvidence(saved); rmErr != nil {
 					return fmt.Errorf("cross-device copy of delivery evidence failed: %v; partial copy %s not removed: %v; worktree retained", copyErr, saved, rmErr)
 				}
@@ -508,14 +510,22 @@ func retireSandboxFiles(repo *git.Git, clone, parent, archive string) error {
 	}
 	// --force allows disposable ignored files (.codegraph, caches, runtime)
 	// after the live git/assignment/MR checks. No RemoveAll fallback on failure.
-	if err := repo.WorktreeRemove(clone, true); err != nil {
+	if err := retireWorktreeRemove(repo, clone); err != nil {
 		if moved {
 			if restore := retireRename(saved, evidence); restore != nil {
 				return fmt.Errorf("remove: %v; evidence retained at %s: %v", err, saved, restore)
 			}
 		}
 		if copied {
-			// The source is still in the checkout; drop the duplicate.
+			// A failed `git worktree remove --force` may already have deleted
+			// .delivery (or part of it) before stopping at, say, a read-only
+			// directory elsewhere in the checkout. The copy may then be the
+			// only evidence left: drop it only when the source tree is still
+			// exactly what was copied (review of hq-0fjoiu).
+			current, mErr := evidenceManifest(evidence)
+			if mErr != nil || !sameEvidence(current, manifest) {
+				return fmt.Errorf("remove: %v; delivery evidence in the checkout changed or was partly removed; verified copy kept at %s", err, saved)
+			}
 			if rmErr := removeCopiedEvidence(saved); rmErr != nil {
 				return fmt.Errorf("remove: %v; duplicate evidence copy left at %s: %v", err, saved, rmErr)
 			}
@@ -523,6 +533,57 @@ func retireSandboxFiles(repo *git.Git, clone, parent, archive string) error {
 		return err
 	}
 	return nil
+}
+
+// retireWorktreeRemove is the forced worktree removal; tests replace it to
+// reproduce a removal that deletes part of the checkout and then fails.
+var retireWorktreeRemove = func(repo *git.Git, clone string) error {
+	return repo.WorktreeRemove(clone, true)
+}
+
+// evidenceManifest lists every entry under root (root itself as ".") with
+// its type, size and link target, without following symlinks.
+func evidenceManifest(root string) (map[string]evidenceEntry, error) {
+	got := map[string]evidenceEntry{}
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		info, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		switch {
+		case info.Mode()&os.ModeSymlink != 0:
+			link, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			got[rel] = evidenceEntry{mode: os.ModeSymlink, link: link}
+		case info.IsDir():
+			got[rel] = evidenceEntry{mode: os.ModeDir}
+		default:
+			got[rel] = evidenceEntry{size: info.Size()}
+		}
+		return nil
+	})
+	return got, err
+}
+
+func sameEvidence(a, b map[string]evidenceEntry) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for rel, w := range b {
+		if g, ok := a[rel]; !ok || g != w {
+			return false
+		}
+	}
+	return true
 }
 
 // evidenceEntry is one entry of a copied evidence tree, for verification.
@@ -536,7 +597,7 @@ type evidenceEntry struct {
 // exist), preserving permission bits and modification times, copying symlinks
 // as symlinks and refusing any other special file. It then re-reads dst and
 // requires the same entries, types, sizes and link targets as src.
-func copyDeliveryEvidence(src, dst string) error {
+func copyDeliveryEvidence(src, dst string) (map[string]evidenceEntry, error) {
 	want := map[string]evidenceEntry{}
 	type dirMeta struct {
 		path  string
@@ -586,56 +647,33 @@ func copyDeliveryEvidence(src, dst string) error {
 		return nil
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	got := map[string]evidenceEntry{}
-	err = filepath.WalkDir(dst, func(p string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		rel, err := filepath.Rel(dst, p)
-		if err != nil {
-			return err
-		}
-		info, err := os.Lstat(p)
-		if err != nil {
-			return err
-		}
-		switch {
-		case info.Mode()&os.ModeSymlink != 0:
-			link, err := os.Readlink(p)
-			if err != nil {
-				return err
-			}
-			got[rel] = evidenceEntry{mode: os.ModeSymlink, link: link}
-		case info.IsDir():
-			got[rel] = evidenceEntry{mode: os.ModeDir}
-		default:
-			got[rel] = evidenceEntry{size: info.Size()}
-		}
-		return nil
-	})
+	got, err := evidenceManifest(dst)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(got) != len(want) {
-		return fmt.Errorf("verify: copied %d entries, source has %d", len(got), len(want))
+		return nil, fmt.Errorf("verify: copied %d entries, source has %d", len(got), len(want))
 	}
-	for rel, w := range want {
-		if g, ok := got[rel]; !ok || g != w {
-			return fmt.Errorf("verify: %s differs after copy", rel)
+	if !sameEvidence(got, want) {
+		for rel := range want {
+			if got[rel] != want[rel] {
+				return nil, fmt.Errorf("verify: %s differs after copy", rel)
+			}
 		}
+		return nil, fmt.Errorf("verify: copy differs from source")
 	}
 	// Deepest first, so restoring a read-only mode cannot block its children.
 	for i := len(dirs) - 1; i >= 0; i-- {
 		if err := os.Chmod(dirs[i].path, dirs[i].mode); err != nil {
-			return err
+			return nil, err
 		}
 		if err := os.Chtimes(dirs[i].path, dirs[i].mtime, dirs[i].mtime); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return want, nil
 }
 
 func copyEvidenceFile(src, dst string, info os.FileInfo) (err error) {
