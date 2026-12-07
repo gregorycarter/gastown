@@ -36,15 +36,20 @@ parent; any other sibling retains the worker.
 ## Idle session cap (`polecat.max_idle_clean`)
 
 An idle polecat whose session is still running cannot be retired. The town
-setting `polecat.max_idle_clean` (default 3; negative disables; 0 keeps none)
-caps how many idle, clean workers per rig may keep a live session. A worker
-counts when every retirement check passes except the live session (a detached
-async preflight still retains it). When a rig has more than the cap, the same
-`gt polecat retire` sweep stops the least recently active excess sessions
-(`gt session stop` path, only after 10 minutes without session activity),
-re-checks under the assignment and lifecycle locks, and retires them through
-the normal path. `--dry-run` reports them as eligible without stopping
-anything. The sweep's `--limit` counts these retirements too.
+setting `polecat.max_idle_clean` caps how many idle, clean workers per rig may
+keep a live session. It is off by default (unset or negative); set e.g. 3 to
+enable it, 0 keeps none. A worker counts only when its agent_state is done or
+idle (never a stale working state), every retirement check passes except the
+live session, and no process other than the session's own agent stack (pane,
+shells, agent binary) runs in the sandbox, nor an async preflight. Idleness is
+measured with tmux: the agent is at its idle prompt with no busy indicator,
+and the window has produced no output for 10 minutes (`#{window_activity}`;
+`#{session_activity}` never moves for detached agent sessions). When a rig has
+more than the cap, the same `gt polecat retire` sweep takes the excess workers
+idle longest, re-checks everything (idleness included) under the assignment
+and lifecycle locks, stops the session (`gt session stop` path) and retires
+them through the normal path. `--dry-run` reports them as eligible without
+stopping anything. The sweep's `--limit` counts these retirements too.
 
 Startup, reuse and retirement share a per-worker filesystem lock. Retirement
 also holds the assignment lock and repeats its checks before mutation. It does

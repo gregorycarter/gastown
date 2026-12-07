@@ -315,20 +315,17 @@ func TestRetireStaleWorkingAgentState(t *testing.T) {
 			}
 		})
 	}
-	t.Run("live session: only a terminal hook is idle", func(t *testing.T) {
+	t.Run("live session: a stale working state is never idle-clean", func(t *testing.T) {
 		f := newRetirementFixture(t)
 		f.fields.AgentState = "working"
 		f.fields.HookBead = "gt-task"
 		f.model["session"] = true
-		f.model["sourceStatus"] = "open" // released, but the session may still be working
-		f.save(t)
-		if r, _, err := f.manager.InspectIdleClean("toast"); err != nil || r.Status != "retained" || !strings.Contains(r.Reason, "(session running)") {
-			t.Fatalf("released hook with live session counted idle: %+v %v", r, err)
-		}
-		f.model["sourceStatus"] = "closed" // chrome: closed hook, idle session
-		f.save(t)
-		if r, running, err := f.manager.InspectIdleClean("toast"); err != nil || !running || r.Status != "eligible" {
-			t.Fatalf("terminal hook with idle session: %+v %v", r, err)
+		for _, status := range []string{"open", "closed"} { // released, terminal (chrome)
+			f.model["sourceStatus"] = status
+			f.save(t)
+			if r, _, err := f.manager.InspectIdleClean("toast"); err != nil || r.Status != "retained" || !strings.Contains(r.Reason, "idle cap: done or idle only") {
+				t.Fatalf("%s hook: stale working counted idle-clean: %+v %v", status, r, err)
+			}
 		}
 	})
 	t.Run("done with a hook still refuses", func(t *testing.T) {
@@ -386,6 +383,14 @@ func TestInspectIdleCleanIgnoresOnlyTheSession(t *testing.T) {
 	if r, _, _ := f.manager.InspectIdleClean("toast"); r.Status != "retained" {
 		t.Fatalf("working polecat counted idle-clean: %+v", r)
 	}
+	// Work the agent started (anything not its own stack) retains it.
+	f.model["sourceStatus"] = "closed"
+	f.model["sourceAssignee"] = ""
+	f.model["openFile"] = filepath.Join(f.clone, "pytest-cache")
+	f.save(t)
+	if r, _, _ := f.manager.InspectIdleClean("toast"); r.Status != "retained" || !strings.Contains(r.Reason, "live_process_in_worktree") {
+		t.Fatalf("sandbox process ignored by idle probe: %+v", r)
+	}
 }
 
 func TestIdleCleanExcessPicksLeastRecentlyActive(t *testing.T) {
@@ -408,13 +413,13 @@ func TestIdleCleanExcessPicksLeastRecentlyActive(t *testing.T) {
 
 func TestMaxIdleCleanForTown(t *testing.T) {
 	town := t.TempDir()
-	if got := MaxIdleCleanForTown(town); got != DefaultMaxIdleClean {
-		t.Fatalf("default: %d", got)
+	if got := MaxIdleCleanForTown(town); got != -1 || DefaultMaxIdleClean != -1 {
+		t.Fatalf("default must be off: %d", got)
 	}
 	if err := os.MkdirAll(filepath.Join(town, "settings"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	for raw, want := range map[string]int{`{"polecat":{"max_idle_clean":5}}`: 5, `{"polecat":{"max_idle_clean":0}}`: 0, `{"polecat":{"max_idle_clean":-1}}`: -1, `{"polecat":{}}`: 3} {
+	for raw, want := range map[string]int{`{"polecat":{"max_idle_clean":5}}`: 5, `{"polecat":{"max_idle_clean":0}}`: 0, `{"polecat":{"max_idle_clean":-1}}`: -1, `{"polecat":{}}`: -1} {
 		if err := os.WriteFile(filepath.Join(town, "settings", "config.json"), []byte(raw), 0644); err != nil {
 			t.Fatal(err)
 		}

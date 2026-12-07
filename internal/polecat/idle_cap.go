@@ -7,11 +7,14 @@ import (
 	"github.com/steveyegge/gastown/internal/config"
 )
 
-// DefaultMaxIdleClean is polecat.max_idle_clean when unset (hq-0fjoiu).
-const DefaultMaxIdleClean = 3
+// DefaultMaxIdleClean is polecat.max_idle_clean when unset (hq-0fjoiu): off
+// until the idle-session stop is proven on live; the daemon runs
+// `gt polecat retire --all`, so a non-negative default would switch it on at
+// install. Set e.g. 3 in town settings to enable.
+const DefaultMaxIdleClean = -1
 
 // MaxIdleCleanForTown returns polecat.max_idle_clean from town settings: the
-// default when unset or unreadable, -1 when disabled (negative).
+// default (off) when unset or unreadable, -1 when disabled (negative).
 func MaxIdleCleanForTown(townRoot string) int {
 	settings, err := config.LoadOrCreateTownSettings(config.TownSettingsPath(townRoot))
 	if err != nil || settings == nil || settings.Polecat == nil || settings.Polecat.MaxIdleClean == nil {

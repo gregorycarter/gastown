@@ -2414,6 +2414,21 @@ func (t *Tmux) GetPanePID(target string) (string, error) {
 	return result, nil
 }
 
+// GetWindowActivity returns the last activity time of the session's current
+// window (#{window_activity}): updated on pane output, unlike
+// #{session_activity}, which for detached agent sessions stays at creation.
+func (t *Tmux) GetWindowActivity(session string) (time.Time, error) {
+	out, err := t.run("display-message", "-t", session, "-p", "#{window_activity}")
+	if err != nil {
+		return time.Time{}, err
+	}
+	timestamp, err := strconv.ParseInt(strings.TrimSpace(out), 10, 64)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("parsing window activity: %w", err)
+	}
+	return time.Unix(timestamp, 0), nil
+}
+
 // GetSessionActivity returns the last activity time for a session.
 // This is updated whenever there's any activity in the session (input/output).
 func (t *Tmux) GetSessionActivity(session string) (time.Time, error) {

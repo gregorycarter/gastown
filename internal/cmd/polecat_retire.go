@@ -25,7 +25,7 @@ func init() {
 	command := &cobra.Command{Use: "retire [rig]", Short: "Retire dormant merged sandboxes and empty completed directories", Args: cobra.MaximumNArgs(1),
 		Long: "Release completed polecat directories after checking source closure, target merge proof, sessions, assignments, MRs, dirty files and stashes. Preserve agent identity, branches and test receipts. Never runs wisp GC. Includes parked rigs without starting agents or dispatching work.\n\n" +
 			"Work not on the target is accepted only when HEAD is exactly the live tip of the worker's branch on origin and the source bead is terminal, released (unassigned) or re-slung to another polecat; the branch and head are recorded in the receipt.\n\n" +
-			"polecat.max_idle_clean (town settings, default 3, negative disables): when more idle, clean workers than that keep a live session, the least recently active excess sessions (idle at least 10 minutes) are stopped and those workers retired through the same checks.",
+			"polecat.max_idle_clean (town settings; off by default, e.g. 3 to enable): when more idle, clean done/idle workers than that keep a live session, the excess sessions longest at their idle prompt (no window output for 10 minutes) are stopped and those workers retired through the same checks.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if all == (len(args) == 1) {
 				return fmt.Errorf("provide one rig or --all")
@@ -151,7 +151,8 @@ type idleCapOps struct {
 	// probe reports whether the worker is retirable apart from its live
 	// session (read-only, under the lifecycle lock).
 	probe func(name string) (polecat.Retirement, bool, error)
-	// activity returns the session's last activity.
+	// activity returns the session window's last output time, or an error
+	// when the agent is not at its idle prompt (tmux IsIdle).
 	activity func(name string) (time.Time, error)
 	// stopAndRetire re-checks under the assignment lock, stops the idle
 	// session (gt session stop path) and runs the normal retirement.
@@ -209,7 +210,7 @@ func newIdleCapOps(town, rigName string, r *rig.Rig, mgr *polecat.Manager, keep 
 	}
 	return idleCapOps{
 		probe:    mgr.InspectIdleClean,
-		activity: func(name string) (time.Time, error) { return t.GetSessionActivity(sessionName(name)) },
+		activity: func(name string) (time.Time, error) { return idleWindowActivity(t, sessionName(name)) },
 		stopAndRetire: func(name string) polecat.Retirement {
 			tag := fmt.Sprintf("max_idle_clean=%d", keep)
 			row := polecat.Retirement{Rig: rigName, Worker: name, Status: "retained"}
@@ -233,6 +234,19 @@ func newIdleCapOps(town, rigName string, r *rig.Rig, mgr *polecat.Manager, keep 
 			if probe.Status != "eligible" {
 				probe.Reason = tag + ": " + probe.Reason
 				return probe
+			}
+			// Idleness again, immediately before the stop: at the prompt with
+			// no busy indicator, and no window output for idleCleanMinIdle.
+			if running {
+				at, err := idleWindowActivity(t, sessionName(name))
+				if err != nil {
+					row.Reason = tag + ": " + err.Error()
+					return row
+				}
+				if idle := time.Since(at); idle < idleCleanMinIdle {
+					row.Reason = fmt.Sprintf("%s: session active %s ago", tag, idle.Round(time.Second))
+					return row
+				}
 			}
 			if dry {
 				probe.Reason = tag + ": idle session would be stopped, then retired"
@@ -259,4 +273,14 @@ func newIdleCapOps(town, rigName string, r *rig.Rig, mgr *polecat.Manager, keep 
 			return result
 		},
 	}
+}
+
+// idleWindowActivity returns the session window's last output time when the
+// agent sits at its idle prompt, else an error. #{session_activity} is not
+// used: for detached agent sessions it never moves past creation.
+func idleWindowActivity(t *tmux.Tmux, sessionName string) (time.Time, error) {
+	if !t.IsIdle(sessionName) {
+		return time.Time{}, fmt.Errorf("session %s is not at its idle prompt", sessionName)
+	}
+	return t.GetWindowActivity(sessionName)
 }

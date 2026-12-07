@@ -583,7 +583,7 @@ type PolecatConfig struct {
 	// session (hq-0fjoiu). Beyond it, `gt polecat retire` (the daemon's
 	// retirement sweep) stops the least recently active idle sessions and
 	// retires those workers through the normal retirement checks.
-	// Unset: 3. Negative: no cap. Zero: keep no idle session.
+	// Unset or negative: off. Zero: keep no idle session.
 	MaxIdleClean *int `json:"max_idle_clean,omitempty"`
 }
 

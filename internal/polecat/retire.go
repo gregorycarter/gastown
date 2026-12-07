@@ -15,7 +15,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/steveyegge/gastown/internal/asyncpreflight"
 	"github.com/steveyegge/gastown/internal/beads"
 	"github.com/steveyegge/gastown/internal/git"
 	"github.com/steveyegge/gastown/internal/session"
@@ -66,11 +65,11 @@ const targetCleanCounterName = "target_clean_counter"
 
 // retireInspectOptions selects the variant of the retirement predicates.
 type retireInspectOptions struct {
-	// ignoreSession skips the live-session check and replaces the sandbox
-	// process scan by the async-preflight marker check: a live idle session's
-	// own processes are rooted in the sandbox. Only the max_idle_clean path
-	// uses it, to decide whether stopping the idle session would make the
-	// worker retirable; RetireMerged always runs the full predicates.
+	// ignoreSession skips the live-session check, accepts only done/idle
+	// agents, and excludes the session's own agent stack from the sandbox
+	// process scan. Only the max_idle_clean path uses it, to decide whether
+	// stopping the idle session would make the worker retirable;
+	// RetireMerged always runs the full predicates.
 	ignoreSession bool
 }
 
@@ -121,6 +120,11 @@ func (m *Manager) inspectRetirementWith(name string, opts retireInspectOptions) 
 			return refuse("hook remains set: " + fields.HookBead)
 		}
 	case "working":
+		if opts.ignoreSession {
+			// The idle-session stop applies only to done/idle workers, never
+			// to a stale working state (review of hq-0fjoiu).
+			return refuse("agent_state=working (idle cap: done or idle only)")
+		}
 		// hq-0fjoiu: a polecat that never ran gt done keeps agent_state=working
 		// after its hook closed (hq-fegsgr), or after the Mayor released or
 		// re-slung its hook bead. The hook bead is the proof the work left
@@ -137,9 +141,6 @@ func (m *Manager) inspectRetirementWith(name string, opts retireInspectOptions) 
 		disposition, why := m.hookDisposition(hook, name)
 		if disposition == "" {
 			return refuse("agent_state=working " + why)
-		}
-		if disposition != "terminal" && opts.ignoreSession {
-			return refuse("agent_state=working hook_bead=" + hook + " " + disposition + " (session running)")
 		}
 		r.StaleWorkingHook = hook
 		r.HookDisposition = disposition
@@ -319,13 +320,20 @@ func (m *Manager) inspectRetirementWith(name string, opts retireInspectOptions) 
 	// the sandbox after gt done and outlives the session. Any live process
 	// rooted in the sandbox, or an unverifiable one, retains it.
 	if opts.ignoreSession {
-		// The idle session's own processes are rooted in the sandbox; only a
-		// detached async preflight is decisive before the session is stopped.
-		// RetireMerged repeats the full process scan after the stop.
-		if !r.Empty {
-			if blocker := asyncpreflight.RunningForWorktree(m.rig.Path, m.clonePath(name), time.Now()); blocker != "" {
-				return refuse(blocker)
+		// The idle session's own agent stack (pane, shells, agent binary) sits
+		// in the sandbox; every other live process there, and any async
+		// preflight, still retains the worker (the kasb-2ifwk pattern). If the
+		// stack cannot be resolved nothing is excluded: fail closed.
+		exclude := map[int]bool{}
+		if m.tmux != nil {
+			if pids, err := m.tmux.AgentStackPIDs(session.PolecatSessionName(session.PrefixFor(m.rig.Name), name)); err == nil {
+				for _, pid := range pids {
+					exclude[pid] = true
+				}
 			}
+		}
+		if blocker := WorktreeActivityBlockerExcluding(m.rig.Path, dir, time.Now(), exclude); blocker != "" {
+			return refuse(blocker)
 		}
 	} else if blocker := WorktreeActivityBlocker(m.rig.Path, dir, time.Now()); blocker != "" {
 		return refuse(blocker)
@@ -337,8 +345,8 @@ func (m *Manager) inspectRetirementWith(name string, opts retireInspectOptions) 
 // InspectIdleClean reports, under the per-polecat lifecycle lock, whether the
 // worker would be retirable if its idle session were stopped (hq-0fjoiu,
 // polecat.max_idle_clean). It runs every retirement predicate except the
-// live-session check, and checks only the async-preflight marker instead of
-// the sandbox process scan (the session's own processes are in the sandbox).
+// live-session check, only for done/idle agents, and scans the sandbox for
+// processes other than the session's own agent stack.
 // sessionRunning reports the session state it observed. Read-only.
 func (m *Manager) InspectIdleClean(name string) (r Retirement, sessionRunning bool, err error) {
 	if !retirementName.MatchString(name) {
