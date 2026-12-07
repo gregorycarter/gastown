@@ -419,3 +419,44 @@ func TestAutoFeedRigs_SkipsParkedAndDockedRigs(t *testing.T) {
 		}
 	}
 }
+
+// hq-90b1f3: kasb-nsv7u (P1) became ready with the queue at 12 over a floor
+// of 10 and was never enqueued. Above the floor (limit 0) a ready P0/P1 is
+// still selected; P2 is not, and exclude labels still apply to P0/P1.
+func TestSelectAutoFeedCandidates_P0P1BypassFloor(t *testing.T) {
+	candidates := []autoFeedCandidate{
+		autoFeedTestCandidate("kasb-nsv7u", 1, "2026-12-06T18:45:00Z"),
+		autoFeedTestCandidate("kasb-p0", 0, "2026-12-06T18:46:00Z"),
+		autoFeedTestCandidate("kasb-p2", 2, "2026-12-06T18:00:00Z"),
+		autoFeedTestCandidate("kasb-held", 1, "2026-12-06T18:00:00Z", "needs-operator"),
+		autoFeedTestCandidate("kasb-queued", 1, "2026-12-06T18:00:00Z"),
+	}
+	selected, rejected := selectAutoFeedCandidates(candidates, defaultAutoFeedPolicy(), map[string]bool{"kasb-queued": true}, 0)
+	if got := autoFeedIDs(selected); len(got) != 2 || got[0] != "kasb-p0" || got[1] != "kasb-nsv7u" {
+		t.Fatalf("selected %v, want [kasb-p0 kasb-nsv7u]", got)
+	}
+	for id, want := range map[string]string{
+		"kasb-p2":     "floor-met",
+		"kasb-held":   "exclude-label=needs-operator",
+		"kasb-queued": "already-scheduled",
+	} {
+		if got := rejectionReason(rejected, id); got != want {
+			t.Errorf("%s rejection = %q, want %q", id, got, want)
+		}
+	}
+}
+
+// Ops-labelled P2 work above the floor stays capped; P0/P1 ops work is not.
+func TestSelectAutoFeedCandidates_OpsAboveFloor(t *testing.T) {
+	candidates := []autoFeedCandidate{
+		autoFeedTestCandidate("bt-ops-p1", 1, "2026-01-01T00:00:00Z", "ci-train-failure"),
+		autoFeedTestCandidate("bt-ops-p2", 2, "2026-01-01T00:00:00Z", "ci-train-failure"),
+	}
+	selected, rejected := selectAutoFeedCandidates(candidates, defaultAutoFeedPolicy(), nil, 0)
+	if got := autoFeedIDs(selected); len(got) != 1 || got[0] != "bt-ops-p1" {
+		t.Fatalf("selected %v, want [bt-ops-p1]", got)
+	}
+	if got := rejectionReason(rejected, "bt-ops-p2"); got != "floor-met" {
+		t.Errorf("bt-ops-p2 rejection = %q, want floor-met", got)
+	}
+}

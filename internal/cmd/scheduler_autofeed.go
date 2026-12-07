@@ -124,6 +124,10 @@ func sortAutoFeedCandidates(candidates []autoFeedCandidate) {
 // already scheduled, carries no excluded label, and (when an allow-list is
 // configured) carries at least one allowed label. Ops-labelled work is capped
 // at policy.MaxOpsSlots concurrently working, unless the bead is P0/P1.
+//
+// hq-90b1f3: limit (the room below the floor) caps only P2 and lower. A ready
+// P0/P1 bead that passes every other check is selected even when the queue is
+// at or above the floor, so a newly unblocked P1 never waits behind it.
 func selectAutoFeedCandidates(candidates []autoFeedCandidate, policy autoFeedPolicy, scheduled map[string]bool, limit int) ([]autoFeedCandidate, []autoFeedRejection) {
 	ordered := make([]autoFeedCandidate, len(candidates))
 	copy(ordered, candidates)
@@ -182,7 +186,7 @@ func selectAutoFeedCandidates(candidates []autoFeedCandidate, policy autoFeedPol
 				continue
 			}
 			opsUsed++
-		} else if len(selected) >= limit {
+		} else if c.Priority > 1 && len(selected) >= limit {
 			reject(c, "floor-met")
 			continue
 		}
@@ -361,10 +365,9 @@ func autoFeedScheduler(townRoot string, floorOverride int, dryRun bool) (*autoFe
 		return nil, fmt.Errorf("assessing scheduled contexts: %w", assessErr)
 	}
 	result.ReadyNow = len(readySlingContextsFromAssessments(assessments))
-	need := floor - result.ReadyNow
-	if need <= 0 {
-		return result, nil
-	}
+	// At or above the floor the scan still runs: ready P0/P1 beads are
+	// enqueued regardless of the floor (hq-90b1f3); need only limits P2+.
+	need := max(floor-result.ReadyNow, 0)
 
 	rigsConfig, err := config.LoadRigsConfig(constants.MayorRigsPath(townRoot))
 	if err != nil {
@@ -455,7 +458,8 @@ The daemon runs this automatically at the top of every dispatch tick when
 scheduler.queue_floor > 0. Run it by hand to inspect or force a top-up.
 
 Candidates must be open, unassigned, of a slingable type, not already
-scheduled, and must pass the label policy:
+scheduled, and must pass the label policy. Ready P0/P1 beads are enqueued
+even when the queue is at or above the floor; the floor limits P2 and lower.
 
   scheduler.queue_floor             minimum ready contexts to maintain (0 = off)
   scheduler.autofeed_labels         allow-list (empty = any label)
