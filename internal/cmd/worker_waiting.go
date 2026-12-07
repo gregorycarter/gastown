@@ -386,6 +386,13 @@ func reconcileWaitingWorkers(town string, dry bool, rigs ...string) ([]waitingEv
 // (hq-t21757); any other needs-review is left alone.
 const waitingPreflightMarker = "Completed worker turn waiting after failed preflight."
 
+// waitingPreflightHoldLabel is added together with needs-review by the
+// failed-preflight path. gt done removes needs-review only while this companion
+// label is still present, so a needs-review someone adds later (after the
+// worker-waiting hold was removed by hand) is never stripped: the notes marker
+// alone is permanent and cannot tell the two apart (hq-t21757 review).
+const waitingPreflightHoldLabel = "needs-review:worker-waiting"
+
 // waitingHoldExempt reports whether a source must not get the worker-waiting
 // needs-review hold. hq-t21757: the hold stayed after the worker recovered and
 // the lander skipped a P0 main-recovery source's next MR for ~11 minutes.
@@ -406,8 +413,8 @@ func waitingPreflightUpdateArgs(fresh *beads.Issue, evidence *waitingEvidence) [
 		note := fmt.Sprintf("Worker turn ended waiting after a failed preflight on a recovery source (main-recovery, ci-train-failure or P0); needs-review not added so the next MR is not held. Preserved branch %s at %s. Proof: %s; runtime: %s.", evidence.Branch, evidence.Head, evidence.Preflight, evidence.Rollout)
 		return append(args, "--append-notes="+note)
 	}
-	note := fmt.Sprintf("%s Preserved branch %s at %s. Proof: %s; runtime: %s. Resolve failure and remove needs-review before recovery.", waitingPreflightMarker, evidence.Branch, evidence.Head, evidence.Preflight, evidence.Rollout)
-	return append(args, "--add-label=needs-review", "--append-notes="+note)
+	note := fmt.Sprintf("%s Preserved branch %s at %s. Proof: %s; runtime: %s. Resolve failure and remove needs-review (and %s) before recovery.", waitingPreflightMarker, evidence.Branch, evidence.Head, evidence.Preflight, evidence.Rollout, waitingPreflightHoldLabel)
+	return append(args, "--add-label=needs-review", "--add-label="+waitingPreflightHoldLabel, "--append-notes="+note)
 }
 
 // workerWaitingReviewBeads is the beads surface clearWorkerWaitingNeedsReview
@@ -458,7 +465,15 @@ func clearWorkerWaitingNeedsReview(bd workerWaitingReviewBeads, sourceID, mrID, 
 		return false
 	}
 	source, err := bd.Show(sourceID)
-	if err != nil || source == nil || !beads.HasLabel(source, "needs-review") {
+	if err != nil || source == nil || !beads.HasLabel(source, waitingPreflightHoldLabel) {
+		return false
+	}
+	if !beads.HasLabel(source, "needs-review") {
+		// The hold was already removed by hand; drop the stale companion so a
+		// needs-review added later for another reason is never taken for ours.
+		if err := bd.Update(sourceID, beads.UpdateOptions{RemoveLabels: []string{waitingPreflightHoldLabel}}); err != nil {
+			fmt.Fprintf(out, "  Warning: could not remove stale %s from %s: %v\n", waitingPreflightHoldLabel, sourceID, err)
+		}
 		return false
 	}
 	preservedBranch, preservedHead := waitingPreservedHead(source.Notes)
@@ -471,7 +486,7 @@ func clearWorkerWaitingNeedsReview(bd workerWaitingReviewBeads, sourceID, mrID, 
 	if newHead == "" || newHead == preservedHead {
 		return false
 	}
-	if err := bd.Update(sourceID, beads.UpdateOptions{RemoveLabels: []string{"needs-review"}}); err != nil {
+	if err := bd.Update(sourceID, beads.UpdateOptions{RemoveLabels: []string{"needs-review", waitingPreflightHoldLabel}}); err != nil {
 		fmt.Fprintf(out, "  Warning: could not remove worker-waiting needs-review from %s: %v\n", sourceID, err)
 		return false
 	}

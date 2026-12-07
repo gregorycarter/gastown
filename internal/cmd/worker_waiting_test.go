@@ -98,6 +98,9 @@ func TestWaitingPreflightUpdateArgsSkipsHoldOnRecoverySources(t *testing.T) {
 			if got := argsHave(args, "--add-label=needs-review"); got != tc.hold {
 				t.Fatalf("needs-review added = %v, want %v (%v)", got, tc.hold, args)
 			}
+			if got := argsHave(args, "--add-label="+waitingPreflightHoldLabel); got != tc.hold {
+				t.Fatalf("companion label added = %v, want %v (%v)", got, tc.hold, args)
+			}
 			note := args[len(args)-1]
 			if !strings.HasPrefix(note, "--append-notes=") || !strings.Contains(note, "polecat/mirelurk/kasb-qyar.350@mx1") {
 				t.Fatalf("evidence note missing: %v", args)
@@ -141,10 +144,13 @@ func TestClearWorkerWaitingNeedsReview(t *testing.T) {
 		labels                    []string
 		want                      bool
 	}{
-		{"same worker new head removes the waiting hold", "earlier\n" + waitingNote(), branch, newHead, []string{"needs-review"}, true},
+		{"same worker new head removes the waiting hold", "earlier\n" + waitingNote(), branch, newHead, []string{"needs-review", waitingPreflightHoldLabel}, true},
 		{"needs-review added by someone else stays", "Mayor: hold for design review", branch, newHead, []string{"needs-review"}, false},
-		{"another worker's submission leaves it", waitingNote(), "polecat/nux/kasb-qyar.350@mx3", newHead, []string{"needs-review"}, false},
-		{"same failed head leaves it", waitingNote(), branch, waitingQyar350Evidence().Head, []string{"needs-review"}, false},
+		// Review fix: the marker note is permanent. After the waiting hold was
+		// removed by hand (both labels), a later human needs-review must stay.
+		{"marker present, needs-review re-added later stays", waitingNote(), branch, newHead, []string{"needs-review"}, false},
+		{"another worker's submission leaves it", waitingNote(), "polecat/nux/kasb-qyar.350@mx3", newHead, []string{"needs-review", waitingPreflightHoldLabel}, false},
+		{"same failed head leaves it", waitingNote(), branch, waitingQyar350Evidence().Head, []string{"needs-review", waitingPreflightHoldLabel}, false},
 		{"no label, nothing to do", waitingNote(), branch, newHead, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -153,12 +159,24 @@ func TestClearWorkerWaitingNeedsReview(t *testing.T) {
 			if got != tc.want {
 				t.Fatalf("removed = %v, want %v", got, tc.want)
 			}
-			if tc.want && (len(bd.removed) != 1 || bd.removed[0] != "needs-review" || len(bd.comments) != 1) {
+			if tc.want && (len(bd.removed) != 2 || bd.removed[0] != "needs-review" || bd.removed[1] != waitingPreflightHoldLabel || len(bd.comments) != 1) {
 				t.Fatalf("removed=%v comments=%v", bd.removed, bd.comments)
 			}
 			if !tc.want && len(bd.removed) != 0 {
 				t.Fatalf("label touched: %v", bd.removed)
 			}
 		})
+	}
+}
+
+// Review fix: needs-review removed by hand but the companion left behind.
+// gt done drops only the stale companion and never touches needs-review.
+func TestClearWorkerWaitingNeedsReviewDropsStaleCompanion(t *testing.T) {
+	bd := &fakeWaitingReviewBeads{issue: &beads.Issue{ID: "kasb-qyar.350", Notes: waitingNote(), Labels: []string{waitingPreflightHoldLabel}}}
+	if clearWorkerWaitingNeedsReview(bd, "kasb-qyar.350", "kasb-wisp-u87hwq", "polecat/mirelurk/kasb-qyar.350@mx2", "2222222222222222222222222222222222222222", io.Discard) {
+		t.Fatal("reported needs-review removed")
+	}
+	if len(bd.removed) != 1 || bd.removed[0] != waitingPreflightHoldLabel {
+		t.Fatalf("removed=%v, want only the stale companion", bd.removed)
 	}
 }
