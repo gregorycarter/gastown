@@ -238,7 +238,7 @@ func (m *Manager) inspectRetirementWith(name string, opts retireInspectOptions) 
 		if err != nil {
 			return r, nil, err
 		}
-		r.PreservedBy = "target"
+		preservedBy := "target"
 		if !merged {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			command := exec.CommandContext(ctx, "git", "rev-list", "--merges", r.TargetHead+".."+r.Head)
@@ -268,10 +268,11 @@ func (m *Manager) inspectRetirementWith(name string, opts retireInspectOptions) 
 				if why := pushedBranchBlocker(g, r.Branch, r.Head); why != "" {
 					return refuse(unlanded + why)
 				}
-				r.PreservedBy = "origin_branch"
+				preservedBy = "origin_branch"
 				r.RemoteBranch = "origin/" + r.Branch
 			}
 		}
+		r.PreservedBy = preservedBy
 		// A sibling cache belongs to this completed worker. Unknown siblings
 		// are retained before removing any checkout, not discovered afterwards.
 		if clone != dir {
