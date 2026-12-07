@@ -25,6 +25,7 @@ type terminalMRCloseOptions struct {
 type terminalMRCloseResult struct {
 	MRID                  string
 	SourceIssue           string
+	Branch                string
 	AgentBead             string
 	Closed                bool
 	AlreadyTerminal       bool
@@ -58,6 +59,7 @@ func closeTerminalMR(b *beads.Beads, mrID string, opts terminalMRCloseOptions) (
 		fields = &beads.MRFields{}
 	}
 	result.SourceIssue = strings.TrimSpace(fields.SourceIssue)
+	result.Branch = strings.TrimSpace(fields.Branch)
 	result.AgentBead = firstNonEmpty(opts.AgentBeadHint, fields.AgentBead)
 	if err := validateTerminalMRCloseSnapshot(mrID, fields, opts.ExpectedMR); err != nil {
 		return result, err

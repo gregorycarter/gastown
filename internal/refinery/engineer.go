@@ -1715,6 +1715,9 @@ func (e *Engineer) closeMRWithReason(mr *MRInfo, closeReason string, mergeCommit
 	}
 	if result.Closed {
 		_, _ = fmt.Fprintf(e.output, "[Engineer] Closed MR bead: %s (%s)\n", mr.ID, closeReason)
+		// hq-2qdxu3: an MR closed without merging releases its branch's
+		// cleanup wisp (the merge path closes it in postMergeMR).
+		closeCleanupWispsForUnmergedMR(e.beads, e.workDir, e.output, mr.ID, firstNonEmpty(mr.Branch, result.Branch), closeReason)
 	}
 	if result.TerminalSnapshotErr != nil {
 		_, _ = fmt.Fprintf(e.output, "[Engineer] Warning: could not persist terminal MR snapshot for %s: %v (a failed active_mr clear may not be repairable)\n", result.AgentBead, result.TerminalSnapshotErr)

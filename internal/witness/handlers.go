@@ -320,9 +320,12 @@ func handlePolecatDonePendingMR(bd *BdCli, workDir, rigName string, payload *Pol
 		return result
 	}
 
-	if err := UpdateCleanupWispState(bd, workDir, wispID, "merge-requested"); err != nil {
-		result.Error = fmt.Errorf("updating wisp state: %w", err)
-		return result
+	// hq-2qdxu3: merge-requested only when an MR really exists for the branch.
+	if state := cleanupWispStateForCompletion(bd, workDir, payload); state == "merge-requested" {
+		if err := UpdateCleanupWispState(bd, workDir, wispID, state); err != nil {
+			result.Error = fmt.Errorf("updating wisp state: %w", err)
+			return result
+		}
 	}
 
 	notifyRefineryMergeReady(workDir, rigName, result)
@@ -2621,8 +2624,11 @@ func processDiscoveredCompletion(bd *BdCli, workDir, rigName string, payload *Po
 		}
 		discovery.WispCreated = wispID
 
-		if err := UpdateCleanupWispState(bd, workDir, wispID, "merge-requested"); err != nil {
-			discovery.Error = fmt.Errorf("updating wisp state: %w", err)
+		// hq-2qdxu3: merge-requested only when an MR really exists for the branch.
+		if state := cleanupWispStateForCompletion(bd, workDir, payload); state == "merge-requested" {
+			if err := UpdateCleanupWispState(bd, workDir, wispID, state); err != nil {
+				discovery.Error = fmt.Errorf("updating wisp state: %w", err)
+			}
 		}
 
 		// Nudge refinery to check merge queue (no permanent mail needed).

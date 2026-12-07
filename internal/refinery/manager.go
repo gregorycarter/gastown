@@ -727,6 +727,12 @@ func (m *Manager) RejectMRWithOptions(idOrBranch string, reason string, opts Rej
 		_, _ = fmt.Fprintf(m.output, "Warning: failed to clear agent bead %s active_mr: %v\n  repair with: gt polecat reconcile <rig>/<polecat> --dry-run\n", closeResult.AgentBead, closeResult.AgentActiveMRClearErr)
 	}
 
+	// hq-2qdxu3: a rejected MR did not merge, so postMergeMR will never close
+	// its branch's cleanup wisp.
+	if closeResult.Closed {
+		closeCleanupWispsForUnmergedMR(b, m.workDir, m.output, mr.ID, firstNonEmpty(mr.Branch, closeResult.Branch), "rejected: "+reason)
+	}
+
 	// Update in-memory state for return value
 	if closeResult.Closed {
 		if err := mr.Close(CloseReasonRejected); err != nil {

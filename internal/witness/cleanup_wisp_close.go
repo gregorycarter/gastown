@@ -52,6 +52,29 @@ func closeCleanupWispsForBranch(bd *BdCli, workDir, branch, reason string) ([]st
 	return closed, errors.Join(errs...)
 }
 
+// OpenCleanupWispsForBranch returns the IDs of open cleanup wisps whose
+// Branch: line is exactly branch, searching the same databases as
+// CloseCleanupWispsForBranch. Callers use it to skip costlier checks when a
+// branch has no wisp to close (hq-2qdxu3).
+func OpenCleanupWispsForBranch(workDir, branch string) ([]string, error) {
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		return nil, nil
+	}
+	bd := DefaultBdCli()
+	var ids []string
+	var errs []error
+	for _, dir := range cleanupWispDirs(workDir) {
+		found, err := openCleanupWispsForBranch(bd, dir, branch, "")
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		ids = append(ids, found...)
+	}
+	return ids, errors.Join(errs...)
+}
+
 // cleanupWispDirs returns the town root first (where patrol scan creates the
 // wisps), then workDir when it is a different database root.
 func cleanupWispDirs(workDir string) []string {
