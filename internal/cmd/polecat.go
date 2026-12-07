@@ -511,15 +511,26 @@ func runPolecatList(cmd *cobra.Command, args []string) error {
 			activeWork = nil
 		}
 
+		// hq-0fjoiu: classify active_mr pointers (one batched MR read; the
+		// full assessment only for terminal or missing MRs) so a stale MR
+		// whose source closed or was re-slung stops reading PENDING_MR.
+		fieldsByName := make(map[string]*beads.AgentFields, len(polecatNames))
+		for _, name := range polecatNames {
+			fieldsByName[name] = parsePolecatAgentFields(agents[polecatBeadIDForRig(r, r.Name, name)])
+		}
+		listTown, _ := workspace.FindFromCwd()
+		mrVerdicts := assessListActiveMRs(newListActiveMRAssessor(bd, listTown, r.Path, r.Name), r.Path, r.Name, polecatNames, fieldsByName)
+
 		// Track known polecat names from filesystem for zombie detection
 		knownNames := make(map[string]bool)
 		for _, name := range polecatNames {
-			agentBeadID := polecatBeadIDForRig(r, r.Name, name)
-			fields := parsePolecatAgentFields(agents[agentBeadID])
-			item := buildPolecatInventoryItem(r.Name, name, fields, activeWork[name], sessions)
+			fields := fieldsByName[name]
+			evidence := assessPolecatAssignedIssueWork(activeWork[name])
 			if activeWorkErr != nil {
-				item = buildPolecatInventoryItemFromEvidence(r.Name, name, fields, polecatActiveWorkLookupError(activeWorkErr), sessions)
+				evidence = polecatActiveWorkLookupError(activeWorkErr)
 			}
+			verdict := mrVerdicts[name]
+			item := buildPolecatInventoryItemWithMRBlocker(r.Name, name, fields, evidence, sessions, verdict.Released, verdict.Blocker)
 			disposition := item.Disposition
 			state := effectivePolecatState(PolecatListItem{
 				State:                item.State,
@@ -1171,6 +1182,8 @@ func runPolecatCheckRecovery(cmd *cobra.Command, args []string) error {
 			})
 			if activeMRAssessment.ReassignedTo != "" {
 				status.Diagnostics = append(status.Diagnostics, fmt.Sprintf("active_mr=%s stale: source re-dispatched to %s", fields.ActiveMR, activeMRAssessment.ReassignedTo))
+			} else if activeMRAssessment.ReslungTo != "" {
+				status.Diagnostics = append(status.Diagnostics, fmt.Sprintf("active_mr=%s stale: source re-slung to %s", fields.ActiveMR, activeMRAssessment.ReslungTo))
 			} else if activeMRAssessment.MissingReleased {
 				status.Diagnostics = append(status.Diagnostics, fmt.Sprintf("active_mr=%s stale: missing, source not this polecat's, branch pushed and clean", fields.ActiveMR))
 			}

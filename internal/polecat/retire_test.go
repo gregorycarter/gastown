@@ -85,7 +85,7 @@ if m.get('lookupError'): print('synthetic lookup failure',file=sys.stderr);sys.e
 if 'show' in a:
  ident=[x for x in a[a.index('show')+1:] if not x.startswith('-')][0]
  if 'polecat' in ident: print(json.dumps([{'id':ident,'title':'worker','status':'open','issue_type':'task','labels':['gt:agent'],'description':m['description']}]))
- elif ident=='gt-task': print(json.dumps([{'id':ident,'status':m['sourceStatus'],'issue_type':'task'}]))
+ elif ident=='gt-task': print(json.dumps([{'id':ident,'status':m['sourceStatus'],'issue_type':'task','assignee':m.get('sourceAssignee','')}]))
  elif ident=='gt-mr': print(json.dumps([{'id':ident,'status':'blocked','labels':['gt:merge-request']}]))
  else: print('unknown issue',file=sys.stderr);sys.exit(1)
 elif 'list' in a: print(json.dumps(m['mrs'] if any('gt:merge-request' in x for x in a) else m['assigned']))
@@ -168,7 +168,8 @@ func TestRetirementRefusesPreservedOrUncertainWork(t *testing.T) {
 			os.WriteFile(filepath.Join(f.clone, ".gitignore"), []byte("changed"), 0600)
 			retirementGit(t, f.clone, "stash", "push")
 		}},
-		{"pushed but unmerged", func(t *testing.T, f *retirementFixture) {
+		{"unmerged, tracking ref only (not on origin)", func(t *testing.T, f *retirementFixture) {
+			useBareOrigin(t, f)
 			os.WriteFile(filepath.Join(f.clone, "product.txt"), []byte("new"), 0600)
 			retirementGit(t, f.clone, "add", "product.txt")
 			retirementGit(t, f.clone, "commit", "-m", "unmerged")

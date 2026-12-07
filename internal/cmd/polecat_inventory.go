@@ -2,6 +2,9 @@ package cmd
 
 import (
 	"fmt"
+	"io"
+	"log"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -88,6 +91,14 @@ func buildPolecatInventoryItemFromEvidence(rigName, polecatName string, fields *
 // confirmed the active_mr does not exist (a closed MR wisp, purged). The MR
 // then no longer blocks; every other blocker still applies (hq-plvxni).
 func buildPolecatInventoryItemWithMR(rigName, polecatName string, fields *beads.AgentFields, activeWorkEvidence polecatActiveWorkEvidence, sessions polecatSessionSet, activeMRMissing bool) polecatInventoryItem {
+	return buildPolecatInventoryItemWithMRBlocker(rigName, polecatName, fields, activeWorkEvidence, sessions, activeMRMissing, "")
+}
+
+// buildPolecatInventoryItemWithMRBlocker adds the list path's active_mr
+// assessment (hq-0fjoiu): activeMRReleased drops the hold exactly like a
+// confirmed-missing MR, and a non-empty activeMRBlocker replaces the generic
+// "status=unknown" blocker with what the lookup found.
+func buildPolecatInventoryItemWithMRBlocker(rigName, polecatName string, fields *beads.AgentFields, activeWorkEvidence polecatActiveWorkEvidence, sessions polecatSessionSet, activeMRMissing bool, activeMRBlocker string) polecatInventoryItem {
 	sessionName, running := sessions.lookup(rigName, polecatName)
 	item := polecatInventoryItem{
 		Rig:            rigName,
@@ -157,6 +168,9 @@ func buildPolecatInventoryItemWithMR(rigName, polecatName string, fields *beads.
 	}
 	if item.ActiveMR != "" && !activeMRMissing {
 		input.ActiveMRBlocker = "active_mr=" + item.ActiveMR + " status=unknown"
+		if activeMRBlocker != "" {
+			input.ActiveMRBlocker = activeMRBlocker
+		}
 	}
 
 	input.State = item.State
@@ -337,4 +351,102 @@ func parsePolecatAgentFields(issue *beads.Issue) *beads.AgentFields {
 	fields := beads.ParseAgentFields(issue.Description)
 	fields.AgentState = beads.ResolveAgentState(issue.Description, issue.AgentState)
 	return fields
+}
+
+// listActiveMRVerdict is the list path's view of one polecat's active_mr.
+type listActiveMRVerdict struct {
+	Released bool   // the hold is stale (AssessActiveMR said not pending)
+	Blocker  string // otherwise, what the lookup found ("" keeps status=unknown)
+}
+
+// listActiveMRAssessor reads MRs for `gt polecat list`; tests replace it.
+type listActiveMRAssessor struct {
+	lookup  func(ids []string) activeMRLookup
+	assess  func(polecatName string, fields *beads.AgentFields, gitSafe bool) polecat.ActiveMRAssessment
+	gitSafe func(clonePath string) bool
+}
+
+// assessListActiveMRs classifies the rig's active_mr pointers for the list
+// path (hq-0fjoiu). One batched lookup reads every MR; only MRs it found
+// terminal or confirmed missing get the full AssessActiveMR (source bead,
+// re-dispatch/re-sling, git safety), so open MRs cost no extra reads.
+func assessListActiveMRs(a listActiveMRAssessor, rigPath, rigName string, polecatNames []string, fieldsByName map[string]*beads.AgentFields) map[string]listActiveMRVerdict {
+	var ids []string
+	seen := map[string]bool{}
+	for _, name := range polecatNames {
+		if f := fieldsByName[name]; f != nil {
+			if mr := strings.TrimSpace(f.ActiveMR); mr != "" && !seen[mr] {
+				seen[mr] = true
+				ids = append(ids, mr)
+			}
+		}
+	}
+	out := map[string]listActiveMRVerdict{}
+	if len(ids) == 0 {
+		return out
+	}
+	lookup := a.lookup(ids)
+	missing := confirmedMissingMRs(ids, lookup)
+	for _, name := range polecatNames {
+		f := fieldsByName[name]
+		if f == nil {
+			continue
+		}
+		mr := strings.TrimSpace(f.ActiveMR)
+		if mr == "" {
+			continue
+		}
+		found := lookup.Found[mr]
+		if found != nil && !beads.IssueStatus(found.Status).IsTerminal() {
+			out[name] = listActiveMRVerdict{Blocker: "active_mr=" + mr + " status=" + found.Status}
+			continue
+		}
+		if found == nil && !missing[mr] {
+			continue // unread: keep status=unknown
+		}
+		// Git safety only ever adds a hold, and proving it costs an
+		// ls-remote. Assess as if safe first; read git only when that
+		// assessment would release the hold.
+		assessment := a.assess(name, f, true)
+		if !assessment.Pending && !a.gitSafe(filepath.Join(rigPath, "polecats", name, rigName)) {
+			assessment = a.assess(name, f, false)
+		}
+		if !assessment.Pending {
+			out[name] = listActiveMRVerdict{Released: true}
+		} else if assessment.Reason != "" {
+			out[name] = listActiveMRVerdict{Blocker: assessment.Reason}
+		}
+	}
+	return out
+}
+
+// newListActiveMRAssessor is the production assessor for one rig.
+func newListActiveMRAssessor(bd *beads.Beads, townRoot, rigPath, rigName string) listActiveMRAssessor {
+	a := listActiveMRAssessor{gitSafe: activeMRGitSafeForWorktree}
+	a.lookup = func(ids []string) activeMRLookup {
+		var onRig func(string) bool
+		if townRoot != "" {
+			onRig = mrOnRigDB(townRoot, rigPath)
+		}
+		return lookupActiveMRs(bd, ids, onRig)
+	}
+	a.assess = func(name string, f *beads.AgentFields, gitSafe bool) polecat.ActiveMRAssessment {
+		// The list is read-only and may assess speculatively (gitSafe=true
+		// first): AssessActiveMR's "releasing" log lines would be misleading.
+		prev := log.Writer()
+		log.SetOutput(io.Discard)
+		defer log.SetOutput(prev)
+		return polecat.AssessActiveMR(bd, polecat.ActiveMRInput{
+			ActiveMR:        f.ActiveMR,
+			SourceIssueHint: agentSourceIssueHint("", f),
+			RequireGitSafe:  true,
+			GitSafe:         gitSafe,
+			CompletionTime:  f.CompletionTime,
+			Polecat:         name,
+			Assignee:        rigName + "/polecats/" + name,
+			Branch:          strings.TrimSpace(f.Branch),
+			HookBead:        strings.TrimSpace(f.HookBead),
+		})
+	}
+	return a
 }

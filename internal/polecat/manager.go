@@ -2473,13 +2473,20 @@ func (m *Manager) List() ([]*Polecat, error) {
 // FindIdlePolecat returns the first safely reusable idle/completed polecat.
 // Done workers use the same work-preservation predicate and must have no session.
 func (m *Manager) FindIdlePolecat() (*Polecat, error) {
+	return m.FindIdlePolecatExcluding(nil)
+}
+
+// FindIdlePolecatExcluding is FindIdlePolecat without the named polecats:
+// spawn uses it to move on to the next candidate after the live reuse gate
+// refused one (hq-0fjoiu), whether or not a scheduler pass cache is active.
+func (m *Manager) FindIdlePolecatExcluding(skip map[string]bool) (*Polecat, error) {
 	polecats, err := m.List()
 	if err != nil {
 		return nil, err
 	}
 	var candidates []*Polecat
 	for _, p := range polecats {
-		if reusablePoolState(p.State) {
+		if reusablePoolState(p.State) && !skip[p.Name] {
 			candidates = append(candidates, p)
 		}
 	}

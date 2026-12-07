@@ -105,6 +105,51 @@ func effectivePolecatDirCap(configured int) int {
 	return configured
 }
 
+// polecatDirCap is the per-rig directory cap (hq-0fjoiu). The rig config key
+// max_polecat_dirs sets it on its own, decoupled from max_polecats (the
+// admission cap), but never below max_polecats: a directory cap under the
+// admission cap would refuse slots admission grants. Unset or <= 0 keeps the
+// previous behaviour, max(max_polecats, minPolecatDirsPerRig).
+func polecatDirCap(maxPolecatDirs, maxPolecats int) int {
+	if maxPolecatDirs <= 0 {
+		return effectivePolecatDirCap(maxPolecats)
+	}
+	if maxPolecatDirs < maxPolecats {
+		return maxPolecats
+	}
+	return maxPolecatDirs
+}
+
+// maxIdleReuseCandidates bounds how many idle polecats one spawn tries to
+// reuse before allocating a new name (hq-0fjoiu).
+const maxIdleReuseCandidates = 5
+
+// reuseIdleCandidates tries first, then each next candidate (excluding those
+// already tried), at most maxIdleReuseCandidates in all and each once. It
+// returns the reused name and lease, or ok=false to allocate a new name.
+func reuseIdleCandidates(first string, next func(skip map[string]bool) (string, error), reuse func(name string) (*polecat.NameLease, error), refused func(name string, err error)) (string, *polecat.NameLease, bool) {
+	tried := map[string]bool{}
+	name := first
+	for attempt := 0; attempt < maxIdleReuseCandidates && name != "" && !tried[name]; attempt++ {
+		tried[name] = true
+		fmt.Printf("Reusing idle polecat: %s\n", name)
+		lease, err := reuse(name)
+		if err == nil {
+			return name, lease, true
+		}
+		refused(name, err)
+		if attempt+1 >= maxIdleReuseCandidates {
+			break
+		}
+		n, err := next(tried)
+		if err != nil {
+			break
+		}
+		name = n
+	}
+	return "", nil, false
+}
+
 func reclaimBrokenIdlePolecatForSling(polecatMgr *polecat.Manager) (bool, error) {
 	polecats, err := polecatMgr.List()
 	if err != nil {
@@ -233,8 +278,6 @@ func SpawnPolecatForSling(rigName string, opts SlingSpawnOptions) (spawned *Spaw
 	// Reusing avoids the overhead of creating a new worktree.
 	idlePolecat, findErr := polecatMgr.FindIdlePolecat()
 	if findErr == nil && idlePolecat != nil {
-		polecatName := idlePolecat.Name
-		fmt.Printf("Reusing idle polecat: %s\n", polecatName)
 
 		// ResumeBranch takes precedence over BaseBranch / integration auto-detection:
 		// when the user (or scheduler) wants to resume an existing PR branch, we
@@ -273,20 +316,34 @@ func SpawnPolecatForSling(rigName string, opts SlingSpawnOptions) (spawned *Spaw
 			BaseBranch:   baseBranch,
 			ResumeBranch: opts.ResumeBranch,
 		}
-		reuseOK := false
-		var reuseLease *polecat.NameLease
-		if _, lease, err := polecatMgr.ReuseIdlePolecatLeased(polecatName, addOpts); err != nil {
-			// kasb-fxi7k: the screen picked it but the live gate said no; do
-			// not pick it again in this scheduler pass.
-			polecat.MarkPassReuseRefused(r.Path, polecatName)
-			if errors.Is(err, polecat.ErrPolecatNeedsRecovery) {
-				fmt.Printf("  Idle polecat %s needs recovery before reuse: %v; allocating new...\n", polecatName, err)
-			} else {
-				fmt.Printf("  Branch-only reuse failed for idle polecat %s: %v; allocating new...\n", polecatName, err)
-			}
-		} else {
-			reuseOK = true
-			reuseLease = lease
+		// hq-0fjoiu: when the live gate refuses the screened candidate, try
+		// the next one (each at most once, up to maxIdleReuseCandidates)
+		// before allocating a new name. Every candidate goes through the same
+		// ReuseIdlePolecatLeased safety checks.
+		polecatName, reuseLease, reuseOK := reuseIdleCandidates(idlePolecat.Name,
+			func(skip map[string]bool) (string, error) {
+				next, err := polecatMgr.FindIdlePolecatExcluding(skip)
+				if err != nil || next == nil {
+					return "", err
+				}
+				return next.Name, nil
+			},
+			func(name string) (*polecat.NameLease, error) {
+				_, lease, err := polecatMgr.ReuseIdlePolecatLeased(name, addOpts)
+				return lease, err
+			},
+			func(name string, err error) {
+				// kasb-fxi7k: the screen picked it but the live gate said no; do
+				// not pick it again in this scheduler pass.
+				polecat.MarkPassReuseRefused(r.Path, name)
+				if errors.Is(err, polecat.ErrPolecatNeedsRecovery) {
+					fmt.Printf("  Idle polecat %s needs recovery before reuse: %v\n", name, err)
+				} else {
+					fmt.Printf("  Branch-only reuse failed for idle polecat %s: %v\n", name, err)
+				}
+			})
+		if !reuseOK {
+			fmt.Println("  No idle polecat could be reused; allocating new...")
 		}
 
 		if reuseOK {
@@ -332,7 +389,7 @@ func SpawnPolecatForSling(rigName string, opts SlingSpawnOptions) (spawned *Spaw
 	// Per-rig directory cap: prevent unbounded worktree accumulation, but only
 	// after trying safe reuse. A reusable preserved polecat should not be blocked
 	// just because the rig is already at the directory cap.
-	maxPolecatDirsPerRig := effectivePolecatDirCap(r.GetIntConfig("max_polecats"))
+	maxPolecatDirsPerRig := polecatDirCap(r.GetIntConfig("max_polecat_dirs"), r.GetIntConfig("max_polecats"))
 	rigPolecatDir := filepath.Join(townRoot, rigName, "polecats")
 	if entries, err := os.ReadDir(rigPolecatDir); err == nil {
 		dirCount := 0

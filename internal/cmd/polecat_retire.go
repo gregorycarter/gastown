@@ -2,14 +2,20 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/steveyegge/gastown/internal/polecat"
+	"github.com/steveyegge/gastown/internal/rig"
+	"github.com/steveyegge/gastown/internal/session"
+	"github.com/steveyegge/gastown/internal/tmux"
+	"github.com/steveyegge/gastown/internal/townlog"
 	"github.com/steveyegge/gastown/internal/workspace"
 )
 
@@ -17,7 +23,9 @@ func init() {
 	var dry, all, jsonOutput bool
 	var limit int
 	command := &cobra.Command{Use: "retire [rig]", Short: "Retire dormant merged sandboxes and empty completed directories", Args: cobra.MaximumNArgs(1),
-		Long: "Release completed polecat directories after checking source closure, target merge proof, sessions, assignments, MRs, dirty files and stashes. Preserve agent identity, branches and test receipts. Never runs wisp GC. Includes parked rigs without starting agents or dispatching work.",
+		Long: "Release completed polecat directories after checking source closure, target merge proof, sessions, assignments, MRs, dirty files and stashes. Preserve agent identity, branches and test receipts. Never runs wisp GC. Includes parked rigs without starting agents or dispatching work.\n\n" +
+			"Work not on the target is accepted only when HEAD is exactly the live tip of the worker's branch on origin and the source bead is terminal, released (unassigned) or re-slung to another polecat; the branch and head are recorded in the receipt.\n\n" +
+			"polecat.max_idle_clean (town settings, default 3, negative disables): when more idle, clean workers than that keep a live session, the least recently active excess sessions (idle at least 10 minutes) are stopped and those workers retired through the same checks.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if all == (len(args) == 1) {
 				return fmt.Errorf("provide one rig or --all")
@@ -42,6 +50,7 @@ func init() {
 			sort.Strings(names)
 			results := []polecat.Retirement{}
 			retired := 0
+			keepIdle := polecat.MaxIdleCleanForTown(town)
 			for _, rigName := range names {
 				// Parking stops execution, not reclamation of proven completed work.
 				// The same live worker/source/MR checks apply in every rig state.
@@ -56,8 +65,11 @@ func init() {
 				if err != nil {
 					return err
 				}
+				rigStart := len(results)
+				inspectedAll := true
 				for _, entry := range entries {
 					if retired >= limit {
+						inspectedAll = false
 						break
 					}
 					if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
@@ -68,6 +80,12 @@ func init() {
 					if row.Status == "retired" || row.Status == "eligible" {
 						retired++
 					}
+				}
+				// hq-0fjoiu: polecat.max_idle_clean. Only after every worker of
+				// the rig was inspected, so "least recently active" is rig-wide.
+				if inspectedAll && retired < limit && keepIdle >= 0 {
+					ops := newIdleCapOps(town, rigName, r, mgr, keepIdle, dry)
+					retired += enforceMaxIdleClean(results[rigStart:], keepIdle, limit-retired, time.Now(), ops)
 				}
 			}
 			if jsonOutput {
@@ -93,16 +111,9 @@ func retirePolecat(town, rigName, name string, mgr *polecat.Manager, dry bool) p
 		return row
 	}
 	defer unlock()
-	reservations, err := readPolecatAdmissionReservations(town)
-	if err != nil {
-		row.Reason = "admission state unavailable: " + err.Error()
+	if reason := retireReservationBlocker(town, rigName); reason != "" {
+		row.Reason = reason
 		return row
-	}
-	for _, reservation := range reservations {
-		if reservation.Rig == rigName {
-			row.Reason = "rig startup reservation in progress"
-			return row
-		}
 	}
 	result, err := mgr.RetireMerged(name, dry)
 	if err != nil {
@@ -112,4 +123,140 @@ func retirePolecat(town, rigName, name string, mgr *polecat.Manager, dry bool) p
 		result.Reason = err.Error()
 	}
 	return result
+}
+
+func retireReservationBlocker(town, rigName string) string {
+	reservations, err := readPolecatAdmissionReservations(town)
+	if err != nil {
+		return "admission state unavailable: " + err.Error()
+	}
+	for _, reservation := range reservations {
+		if reservation.Rig == rigName {
+			return "rig startup reservation in progress"
+		}
+	}
+	return ""
+}
+
+// idleCleanMinIdle is how long an idle session must have been inactive
+// before max_idle_clean stops it: a fresh or just-used session is left alone.
+const idleCleanMinIdle = 10 * time.Minute
+
+// sessionRunningReason is the retirement refusal of a worker whose only
+// known blocker so far is its live session.
+const sessionRunningReason = "session_state=running"
+
+// idleCapOps are the effects enforceMaxIdleClean needs; tests replace them.
+type idleCapOps struct {
+	// probe reports whether the worker is retirable apart from its live
+	// session (read-only, under the lifecycle lock).
+	probe func(name string) (polecat.Retirement, bool, error)
+	// activity returns the session's last activity.
+	activity func(name string) (time.Time, error)
+	// stopAndRetire re-checks under the assignment lock, stops the idle
+	// session (gt session stop path) and runs the normal retirement.
+	stopAndRetire func(name string) polecat.Retirement
+}
+
+// enforceMaxIdleClean applies polecat.max_idle_clean to one rig's retirement
+// rows (hq-0fjoiu). An idle-clean worker is one whose only retirement blocker
+// is its live session. When there are more than keep of them, the least
+// recently active excess sessions are stopped and those workers retired via
+// the normal path, at most budget of them. Rows are replaced in place; it
+// returns how many were retired (or, in a dry run, would be).
+func enforceMaxIdleClean(rows []polecat.Retirement, keep, budget int, now time.Time, ops idleCapOps) int {
+	if keep < 0 || budget <= 0 {
+		return 0
+	}
+	index := map[string]int{}
+	var candidates []polecat.IdleCleanCandidate
+	for i, row := range rows {
+		if row.Status != "retained" || row.Reason != sessionRunningReason {
+			continue
+		}
+		probe, running, err := ops.probe(row.Worker)
+		if err != nil || !running || probe.Status != "eligible" {
+			continue
+		}
+		at, err := ops.activity(row.Worker)
+		if err != nil {
+			continue
+		}
+		index[row.Worker] = i
+		candidates = append(candidates, polecat.IdleCleanCandidate{Worker: row.Worker, LastActivity: at})
+	}
+	done := 0
+	for _, c := range polecat.IdleCleanExcess(candidates, keep) {
+		if done >= budget {
+			break
+		}
+		if now.Sub(c.LastActivity) < idleCleanMinIdle {
+			continue // counted against the cap, but not stopped yet
+		}
+		row := ops.stopAndRetire(c.Worker)
+		rows[index[c.Worker]] = row
+		if row.Status == "retired" || row.Status == "eligible" {
+			done++
+		}
+	}
+	return done
+}
+
+func newIdleCapOps(town, rigName string, r *rig.Rig, mgr *polecat.Manager, keep int, dry bool) idleCapOps {
+	t := tmux.NewTmux()
+	sessionName := func(name string) string {
+		return session.PolecatSessionName(session.PrefixFor(rigName), name)
+	}
+	return idleCapOps{
+		probe:    mgr.InspectIdleClean,
+		activity: func(name string) (time.Time, error) { return t.GetSessionActivity(sessionName(name)) },
+		stopAndRetire: func(name string) polecat.Retirement {
+			tag := fmt.Sprintf("max_idle_clean=%d", keep)
+			row := polecat.Retirement{Rig: rigName, Worker: name, Status: "retained"}
+			unlock, err := tryAcquireSlingAssigneeLock(town, rigName+"/polecats/"+name)
+			if err != nil {
+				row.Reason = tag + ": " + err.Error()
+				return row
+			}
+			defer unlock()
+			if reason := retireReservationBlocker(town, rigName); reason != "" {
+				row.Reason = tag + ": " + reason
+				return row
+			}
+			// Re-check under the assignment lock: nothing may have been slung
+			// to the worker since the selection pass.
+			probe, running, err := mgr.InspectIdleClean(name)
+			if err != nil {
+				row.Reason = tag + ": " + err.Error()
+				return row
+			}
+			if probe.Status != "eligible" {
+				probe.Reason = tag + ": " + probe.Reason
+				return probe
+			}
+			if dry {
+				probe.Reason = tag + ": idle session would be stopped, then retired"
+				return probe
+			}
+			if running {
+				if err := polecat.NewSessionManager(t, r).Stop(name, false); err != nil && !errors.Is(err, polecat.ErrSessionNotFound) {
+					row.Reason = tag + ": stopping idle session: " + err.Error()
+					return row
+				}
+				_ = townlog.NewLogger(town).Log(townlog.EventKill, rigName+"/"+name, "gt polecat retire: "+tag+" idle session")
+			}
+			result, err := mgr.RetireMerged(name, false)
+			if err != nil {
+				result.Rig, result.Worker, result.Status = rigName, name, "retained"
+				result.Reason = tag + ": session stopped; " + err.Error()
+				return result
+			}
+			if result.Status == "retired" {
+				result.Reason = strings.TrimSpace(tag + ": idle session stopped. " + result.Reason)
+			} else {
+				result.Reason = tag + ": session stopped; " + result.Reason
+			}
+			return result
+		},
+	}
 }

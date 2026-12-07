@@ -17,10 +17,34 @@ gt polecat retire hisn --limit 30 --json
 Retirement requires a dormant completed/idle identity, no hook or nonterminal
 assignment (including blocked work), no pending MR or startup reservation, a
 terminal source bead, and clean Git state without branch-local stashes. The
-branch must already be represented on the rig's default target by ancestry or
-rebased patch equivalence. A pushed feature branch alone is insufficient;
-unlanded merge commits require review. Unknown database/session/Git state keeps
-the directory. Empty leftover directories use the same lifecycle checks.
+branch must be represented on the rig's default target by ancestry or rebased
+patch equivalence, or (hq-0fjoiu) HEAD must be exactly the live tip of the
+worker's branch on origin (checked with ls-remote, not a tracking ref). The
+source must be terminal, or released (open and unassigned), or re-slung to a
+different polecat; the receipt records `preserved_by`, `remote_branch`, `head`
+and `source_disposition`, so pushed work can be recovered from origin. Work that
+is neither on the target nor pushed at HEAD keeps the refusal "commits not
+represented on <target>". Unknown database/session/Git state keeps the
+directory. Empty leftover directories use the same lifecycle checks.
+
+`agent_state=working` is accepted as done only when its hook bead resolves and
+is terminal (a polecat that never ran `gt done`); an empty or unreadable hook
+still refuses. The `target_clean_counter` file gt writes beside the checkout
+(`polecat.target_clean_policy`) is a recognised sibling and is removed with the
+parent; any other sibling retains the worker.
+
+## Idle session cap (`polecat.max_idle_clean`)
+
+An idle polecat whose session is still running cannot be retired. The town
+setting `polecat.max_idle_clean` (default 3; negative disables; 0 keeps none)
+caps how many idle, clean workers per rig may keep a live session. A worker
+counts when every retirement check passes except the live session (a detached
+async preflight still retains it). When a rig has more than the cap, the same
+`gt polecat retire` sweep stops the least recently active excess sessions
+(`gt session stop` path, only after 10 minutes without session activity),
+re-checks under the assignment and lifecycle locks, and retires them through
+the normal path. `--dry-run` reports them as eligible without stopping
+anything. The sweep's `--limit` counts these retirements too.
 
 Startup, reuse and retirement share a per-worker filesystem lock. Retirement
 also holds the assignment lock and repeats its checks before mutation. It does
@@ -28,6 +52,10 @@ not kill sessions or run wisp GC, reaper, compact, or product-bead deletion.
 
 Before removing a Git worktree, its `.delivery` evidence and an identity/merge
 receipt are preserved under `<rig>/.runtime/polecat-retirements/<worker>/<time>/`.
+When that archive is on another filesystem (the rename fails with EXDEV), the
+evidence is copied with modes and modification times, the copy is verified
+entry by entry (types, sizes, link targets), and only then is the worktree
+removed. A failed copy or verify removes the partial copy and keeps the worktree.
 The disposable checkout, CodeGraph index and ignored build caches are removed.
 The agent identity and history, product/MR beads and Git branch refs survive.
 Recognized sibling `.cache/polecat-deps` dependency caches are retired under the

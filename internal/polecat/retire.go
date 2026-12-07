@@ -5,15 +5,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/steveyegge/gastown/internal/asyncpreflight"
 	"github.com/steveyegge/gastown/internal/beads"
 	"github.com/steveyegge/gastown/internal/git"
+	"github.com/steveyegge/gastown/internal/session"
 )
 
 // Retirement removes only a dormant, completed sandbox. Product/MR/molecule
@@ -35,6 +40,38 @@ type Retirement struct {
 	HostFreeBefore *int64 `json:"host_free_before_bytes,omitempty"`
 	HostFreeAfter  *int64 `json:"host_free_after_bytes,omitempty"`
 	HostFreeDelta  *int64 `json:"observed_host_free_delta_bytes,omitempty"`
+
+	// PreservedBy says where the worker's commits survive once the checkout is
+	// gone: "target" (ancestry or patch-equivalence on Target) or
+	// "origin_branch" (hq-0fjoiu: HEAD is exactly the live tip of
+	// RemoteBranch, so the work is recoverable from origin at Head).
+	PreservedBy  string `json:"preserved_by,omitempty"`
+	RemoteBranch string `json:"remote_branch,omitempty"`
+	// SourceDisposition is how the source stopped being this worker's:
+	// "terminal", "released" (open and unassigned) or "reslung:<assignee>".
+	SourceDisposition string `json:"source_disposition,omitempty"`
+	// StaleWorkingHook is set when agent_state=working was accepted as done
+	// because the hook bead it names is terminal (hq-0fjoiu).
+	StaleWorkingHook string `json:"stale_working_hook,omitempty"`
+	// HookDisposition is that hook bead's "terminal", "released" or
+	// "reslung:<assignee>".
+	HookDisposition string `json:"hook_disposition,omitempty"`
+}
+
+// targetCleanCounterName is the one gt-written file allowed beside the
+// checkout: targetCleanCounterFile in target_clean.go persists the
+// polecat.target_clean_policy every_n_beads counter there. It is removed with the
+// parent after the worktree; anything else beside the checkout is retained.
+const targetCleanCounterName = "target_clean_counter"
+
+// retireInspectOptions selects the variant of the retirement predicates.
+type retireInspectOptions struct {
+	// ignoreSession skips the live-session check and replaces the sandbox
+	// process scan by the async-preflight marker check: a live idle session's
+	// own processes are rooted in the sandbox. Only the max_idle_clean path
+	// uses it, to decide whether stopping the idle session would make the
+	// worker retirable; RetireMerged always runs the full predicates.
+	ignoreSession bool
 }
 
 var retirementName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
@@ -44,6 +81,10 @@ func reusablePoolState(state State) bool { return state == StateIdle || state ==
 // inspectRetirement is read-only and is repeated while holding the same
 // per-polecat lock as Add/Reuse/Remove. The command also holds the sling lock.
 func (m *Manager) inspectRetirement(name string) (Retirement, *beads.Issue, error) {
+	return m.inspectRetirementWith(name, retireInspectOptions{})
+}
+
+func (m *Manager) inspectRetirementWith(name string, opts retireInspectOptions) (Retirement, *beads.Issue, error) {
 	r := Retirement{Rig: m.rig.Name, Worker: name, Status: "retained"}
 	refuse := func(reason string) (Retirement, *beads.Issue, error) { r.Reason = reason; return r, nil, nil }
 	if !retirementName.MatchString(name) {
@@ -62,8 +103,10 @@ func (m *Manager) inspectRetirement(name string) (Retirement, *beads.Issue, erro
 	} else if !os.IsNotExist(err) {
 		return r, nil, err
 	}
-	if blocker := m.brokenIdleReclaimSessionBlocker(name); blocker != "" {
-		return refuse(blocker)
+	if !opts.ignoreSession {
+		if blocker := m.brokenIdleReclaimSessionBlocker(name); blocker != "" {
+			return refuse(blocker)
+		}
 	}
 	agent, fields, err := m.agentBeads().GetAgentBead(m.agentBeadID(name))
 	if err != nil {
@@ -72,11 +115,36 @@ func (m *Manager) inspectRetirement(name string) (Retirement, *beads.Issue, erro
 	if agent == nil || fields == nil {
 		return refuse("agent identity unavailable")
 	}
-	if fields.AgentState != "done" && fields.AgentState != "idle" && fields.AgentState != "nuked" {
+	switch fields.AgentState {
+	case "done", "idle", "nuked":
+		if fields.HookBead != "" {
+			return refuse("hook remains set: " + fields.HookBead)
+		}
+	case "working":
+		// hq-0fjoiu: a polecat that never ran gt done keeps agent_state=working
+		// after its hook closed (hq-fegsgr), or after the Mayor released or
+		// re-slung its hook bead. The hook bead is the proof the work left
+		// this worker: terminal, released (open, unassigned) or assigned to a
+		// different polecat. Released or re-slung counts only with no running
+		// session (always so here, unless the max_idle_clean probe ignores
+		// the session: then only a terminal hook makes it idle). An empty or
+		// unreadable hook proves nothing (a formula sling spawns with an
+		// empty hook), so it still refuses. Every other check still applies.
+		hook := strings.TrimSpace(fields.HookBead)
+		if hook == "" {
+			return refuse("agent_state=working")
+		}
+		disposition, why := m.hookDisposition(hook, name)
+		if disposition == "" {
+			return refuse("agent_state=working " + why)
+		}
+		if disposition != "terminal" && opts.ignoreSession {
+			return refuse("agent_state=working hook_bead=" + hook + " " + disposition + " (session running)")
+		}
+		r.StaleWorkingHook = hook
+		r.HookDisposition = disposition
+	default:
 		return refuse("agent_state=" + fields.AgentState)
-	}
-	if fields.HookBead != "" {
-		return refuse("hook remains set: " + fields.HookBead)
 	}
 	if fields.PushFailed || fields.MRFailed {
 		return refuse("unfinished push or MR recovery")
@@ -170,6 +238,7 @@ func (m *Manager) inspectRetirement(name string) (Retirement, *beads.Issue, erro
 		if err != nil {
 			return r, nil, err
 		}
+		r.PreservedBy = "target"
 		if !merged {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			command := exec.CommandContext(ctx, "git", "rev-list", "--merges", r.TargetHead+".."+r.Head)
@@ -179,22 +248,45 @@ func (m *Manager) inspectRetirement(name string) (Retirement, *beads.Issue, erro
 			if mergeErr != nil {
 				return r, nil, mergeErr
 			}
+			unlanded := ""
 			if strings.TrimSpace(string(merges)) != "" {
-				return refuse("unlanded merge commits require review")
+				unlanded = "unlanded merge commits require review"
+			} else {
+				cherry, err := g.Cherry(r.TargetHead, r.Head)
+				if err != nil {
+					return r, nil, err
+				}
+				if git.CountCherryUnmergedCommits(cherry) > 0 {
+					unlanded = "commits not represented on " + r.Target
+				}
 			}
-			cherry, err := g.Cherry(r.TargetHead, r.Head)
-			if err != nil {
-				return r, nil, err
-			}
-			if git.CountCherryUnmergedCommits(cherry) > 0 {
-				return refuse("commits not represented on " + r.Target)
+			if unlanded != "" {
+				// hq-0fjoiu: work not on the target is still preserved when this
+				// exact HEAD is the live tip of the worker's branch on origin.
+				// The source must then have left this worker (checked below).
+				// Anything not pushed at HEAD keeps the original refusal.
+				if why := pushedBranchBlocker(g, r.Branch, r.Head); why != "" {
+					return refuse(unlanded + why)
+				}
+				r.PreservedBy = "origin_branch"
+				r.RemoteBranch = "origin/" + r.Branch
 			}
 		}
 		// A sibling cache belongs to this completed worker. Unknown siblings
 		// are retained before removing any checkout, not discovered afterwards.
 		if clone != dir {
 			for _, entry := range entries {
-				if entry.Name() != filepath.Base(clone) && entry.Name() != ".cache" {
+				switch entry.Name() {
+				case filepath.Base(clone), ".cache":
+				case targetCleanCounterName:
+					info, err := os.Lstat(filepath.Join(dir, targetCleanCounterName))
+					if err != nil {
+						return r, nil, err
+					}
+					if !info.Mode().IsRegular() || info.Size() > 64 {
+						return refuse("unrecognized worker sibling: " + entry.Name() + " (not a counter file)")
+					}
+				default:
 					return refuse("unrecognized worker sibling: " + entry.Name())
 				}
 			}
@@ -209,9 +301,11 @@ func (m *Manager) inspectRetirement(name string) (Retirement, *beads.Issue, erro
 		if err != nil {
 			return r, nil, err
 		}
-		if source == nil || !beads.IssueStatus(source.Status).IsTerminal() {
-			return refuse("source is not terminal: " + r.Source)
+		disposition, why := sourceLeftWorker(source, name, m.assigneeID(name))
+		if disposition == "" {
+			return refuse("source is not terminal: " + r.Source + why)
 		}
+		r.SourceDisposition = disposition
 	} else if !r.Empty {
 		return refuse("source identity unavailable")
 	}
@@ -223,11 +317,46 @@ func (m *Manager) inspectRetirement(name string) (Retirement, *beads.Issue, erro
 	// kasb-84hoc: a detached async preflight (and its pytest children) runs in
 	// the sandbox after gt done and outlives the session. Any live process
 	// rooted in the sandbox, or an unverifiable one, retains it.
-	if blocker := WorktreeActivityBlocker(m.rig.Path, dir, time.Now()); blocker != "" {
+	if opts.ignoreSession {
+		// The idle session's own processes are rooted in the sandbox; only a
+		// detached async preflight is decisive before the session is stopped.
+		// RetireMerged repeats the full process scan after the stop.
+		if !r.Empty {
+			if blocker := asyncpreflight.RunningForWorktree(m.rig.Path, m.clonePath(name), time.Now()); blocker != "" {
+				return refuse(blocker)
+			}
+		}
+	} else if blocker := WorktreeActivityBlocker(m.rig.Path, dir, time.Now()); blocker != "" {
 		return refuse(blocker)
 	}
 	r.Status = "eligible"
 	return r, agent, nil
+}
+
+// InspectIdleClean reports, under the per-polecat lifecycle lock, whether the
+// worker would be retirable if its idle session were stopped (hq-0fjoiu,
+// polecat.max_idle_clean). It runs every retirement predicate except the
+// live-session check, and checks only the async-preflight marker instead of
+// the sandbox process scan (the session's own processes are in the sandbox).
+// sessionRunning reports the session state it observed. Read-only.
+func (m *Manager) InspectIdleClean(name string) (r Retirement, sessionRunning bool, err error) {
+	if !retirementName.MatchString(name) {
+		return Retirement{}, false, fmt.Errorf("invalid worker name")
+	}
+	if m.tmux == nil {
+		return Retirement{Rig: m.rig.Name, Worker: name, Status: "retained", Reason: "session_state=unverified"}, false, nil
+	}
+	fl, err := m.lockPolecat(name)
+	if err != nil {
+		return Retirement{}, false, err
+	}
+	defer fl.Unlock()
+	sessionRunning, err = m.tmux.HasSession(session.PolecatSessionName(session.PrefixFor(m.rig.Name), name))
+	if err != nil {
+		return Retirement{Rig: m.rig.Name, Worker: name, Status: "retained", Reason: fmt.Sprintf("session_state=lookup_error: %v", err)}, false, nil
+	}
+	r, _, err = m.inspectRetirementWith(name, retireInspectOptions{ignoreSession: true})
+	return r, sessionRunning, err
 }
 
 // RetireMerged performs no deletion on uncertain state. Dry runs use exactly
@@ -292,6 +421,9 @@ func (m *Manager) RetireMerged(name string, dryRun bool) (Retirement, error) {
 			}
 		}
 		if m.polecatDir(name) != clone {
+			if err := removeTargetCleanCounter(m.polecatDir(name)); err != nil {
+				return r, fmt.Errorf("worktree removed, parent retained: %w", err)
+			}
 			if err := os.Remove(m.polecatDir(name)); err != nil {
 				return r, fmt.Errorf("worktree removed, parent retained: %w", err)
 			}
@@ -330,18 +462,46 @@ func writeRetirementEvidence(archive string, r Retirement, agent *beads.Issue) e
 	return os.Rename(temp, filepath.Join(archive, "retirement.json"))
 }
 
+// retireRename is os.Rename. Tests replace it to inject EXDEV: a second
+// device cannot be mounted in a macOS test.
+var retireRename = os.Rename
+
 func retireSandboxFiles(repo *git.Git, clone, parent, archive string) error {
 	evidence := filepath.Join(clone, ".delivery")
 	saved := filepath.Join(archive, "delivery")
-	moved := false
+	moved, copied := false, false
 	if info, err := os.Lstat(evidence); err == nil {
 		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("delivery evidence is not a real directory")
 		}
-		if err := os.Rename(evidence, saved); err != nil {
+		if err := retireRename(evidence, saved); err == nil {
+			moved = true
+		} else if errors.Is(err, syscall.EXDEV) {
+			// hq-0fjoiu: the archive root may live on another volume (kasb_core's
+			// polecat-retirements were symlinked to GasCity on 8 Nov). Copy and
+			// verify; WorktreeRemove then drops the source with the checkout.
+			// On any failure only the partial COPY is removed: the source and the
+			// worktree stay exactly as they were.
+			if copyErr := copyDeliveryEvidence(evidence, saved); copyErr != nil {
+				if rmErr := removeCopiedEvidence(saved); rmErr != nil {
+					return fmt.Errorf("cross-device copy of delivery evidence failed: %v; partial copy %s not removed: %v; worktree retained", copyErr, saved, rmErr)
+				}
+				return fmt.Errorf("cross-device copy of delivery evidence failed: %v; worktree retained", copyErr)
+			}
+			copied = true
+			// The verified copy is now the evidence. A read-only directory in
+			// the source would make git unable to delete it (the rename path
+			// moved it out of the checkout instead), so open the source's own
+			// directories for removal; nothing outside .delivery is touched.
+			if err := makeDirsWritable(evidence); err != nil {
+				if rmErr := removeCopiedEvidence(saved); rmErr != nil {
+					return fmt.Errorf("preparing copied delivery evidence for removal: %v; duplicate copy left at %s: %v", err, saved, rmErr)
+				}
+				return fmt.Errorf("preparing copied delivery evidence for removal: %v; worktree retained", err)
+			}
+		} else {
 			return err
 		}
-		moved = true
 	} else if !os.IsNotExist(err) {
 		return err
 	}
@@ -349,11 +509,296 @@ func retireSandboxFiles(repo *git.Git, clone, parent, archive string) error {
 	// after the live git/assignment/MR checks. No RemoveAll fallback on failure.
 	if err := repo.WorktreeRemove(clone, true); err != nil {
 		if moved {
-			if restore := os.Rename(saved, evidence); restore != nil {
+			if restore := retireRename(saved, evidence); restore != nil {
 				return fmt.Errorf("remove: %v; evidence retained at %s: %v", err, saved, restore)
+			}
+		}
+		if copied {
+			// The source is still in the checkout; drop the duplicate.
+			if rmErr := removeCopiedEvidence(saved); rmErr != nil {
+				return fmt.Errorf("remove: %v; duplicate evidence copy left at %s: %v", err, saved, rmErr)
 			}
 		}
 		return err
 	}
 	return nil
+}
+
+// evidenceEntry is one entry of a copied evidence tree, for verification.
+type evidenceEntry struct {
+	mode os.FileMode // type bits only
+	size int64
+	link string
+}
+
+// copyDeliveryEvidence copies the directory tree src to dst (which must not
+// exist), preserving permission bits and modification times, copying symlinks
+// as symlinks and refusing any other special file. It then re-reads dst and
+// requires the same entries, types, sizes and link targets as src.
+func copyDeliveryEvidence(src, dst string) error {
+	want := map[string]evidenceEntry{}
+	type dirMeta struct {
+		path  string
+		mode  os.FileMode
+		mtime time.Time
+	}
+	var dirs []dirMeta
+	err := filepath.WalkDir(src, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		info, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		switch {
+		case info.Mode()&os.ModeSymlink != 0:
+			link, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			if err := os.Symlink(link, target); err != nil {
+				return err
+			}
+			want[rel] = evidenceEntry{mode: os.ModeSymlink, link: link}
+		case info.IsDir():
+			// Writable while filling; the real mode and mtime are applied last.
+			// Mkdir (not MkdirAll): dst itself must not exist yet.
+			if err := os.Mkdir(target, 0700); err != nil {
+				return err
+			}
+			dirs = append(dirs, dirMeta{target, info.Mode().Perm(), info.ModTime()})
+			want[rel] = evidenceEntry{mode: os.ModeDir}
+		case info.Mode().IsRegular():
+			if err := copyEvidenceFile(p, target, info); err != nil {
+				return err
+			}
+			want[rel] = evidenceEntry{size: info.Size()}
+		default:
+			return fmt.Errorf("unsupported file type in delivery evidence: %s (%s)", rel, info.Mode().Type())
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	got := map[string]evidenceEntry{}
+	err = filepath.WalkDir(dst, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(dst, p)
+		if err != nil {
+			return err
+		}
+		info, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		switch {
+		case info.Mode()&os.ModeSymlink != 0:
+			link, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			got[rel] = evidenceEntry{mode: os.ModeSymlink, link: link}
+		case info.IsDir():
+			got[rel] = evidenceEntry{mode: os.ModeDir}
+		default:
+			got[rel] = evidenceEntry{size: info.Size()}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(got) != len(want) {
+		return fmt.Errorf("verify: copied %d entries, source has %d", len(got), len(want))
+	}
+	for rel, w := range want {
+		if g, ok := got[rel]; !ok || g != w {
+			return fmt.Errorf("verify: %s differs after copy", rel)
+		}
+	}
+	// Deepest first, so restoring a read-only mode cannot block its children.
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if err := os.Chmod(dirs[i].path, dirs[i].mode); err != nil {
+			return err
+		}
+		if err := os.Chtimes(dirs[i].path, dirs[i].mtime, dirs[i].mtime); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func copyEvidenceFile(src, dst string, info os.FileInfo) (err error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := out.Close(); err == nil {
+			err = closeErr
+		}
+	}()
+	n, err := io.Copy(out, in)
+	if err != nil {
+		return err
+	}
+	if n != info.Size() {
+		return fmt.Errorf("short copy of %s: %d of %d bytes", src, n, info.Size())
+	}
+	if err := out.Sync(); err != nil {
+		return err
+	}
+	if err := out.Chmod(info.Mode().Perm()); err != nil {
+		return err
+	}
+	return os.Chtimes(dst, info.ModTime(), info.ModTime())
+}
+
+// removeCopiedEvidence removes a copy made by copyDeliveryEvidence. Only the
+// copy under the archive is ever removed this way, never the source.
+func removeCopiedEvidence(dst string) error {
+	if _, err := os.Lstat(dst); os.IsNotExist(err) {
+		return nil
+	}
+	// Restored read-only directory modes would block RemoveAll.
+	_ = makeDirsWritable(dst)
+	return os.RemoveAll(dst)
+}
+
+// makeDirsWritable adds owner rwx to every directory under root (root
+// included) without following symlinks. Files keep their modes: unlinking
+// needs only a writable directory.
+func makeDirsWritable(root string) error {
+	return filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if d != nil && d.IsDir() && errors.Is(walkErr, fs.ErrPermission) {
+				// Unreadable directory: open it, then descend.
+				if err := os.Chmod(p, 0700); err != nil {
+					return err
+				}
+				return nil
+			}
+			return walkErr
+		}
+		if d.IsDir() && d.Type()&os.ModeSymlink == 0 {
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			if info.Mode().Perm()&0700 != 0700 {
+				return os.Chmod(p, info.Mode().Perm()|0700)
+			}
+		}
+		return nil
+	})
+}
+
+// removeTargetCleanCounter removes the gt-written reuse counter beside the
+// checkout, and only when it is still a regular file.
+func removeTargetCleanCounter(parent string) error {
+	p := filepath.Join(parent, targetCleanCounterName)
+	info, err := os.Lstat(p)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", p)
+	}
+	return os.Remove(p)
+}
+
+// pushedBranchBlocker returns "" when head is exactly the live tip of branch
+// on origin's push target (ls-remote; a stale tracking ref is not evidence),
+// or a suffix explaining why not.
+func pushedBranchBlocker(g *git.Git, branch, head string) string {
+	if branch == "" || branch == "HEAD" {
+		return "; no branch to check on origin"
+	}
+	tip, err := g.PushRemoteBranchTip("origin", branch)
+	if err != nil {
+		return "; origin branch unverifiable: " + err.Error()
+	}
+	if tip == "" {
+		return "; branch not on origin"
+	}
+	if tip != head {
+		return "; origin/" + branch + " is at " + shortSHA(tip) + ", not HEAD " + shortSHA(head)
+	}
+	return ""
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
+	}
+	return sha
+}
+
+// hookDisposition classifies a stale working polecat's hook bead like a
+// source (sourceLeftWorker): "terminal", "released" or "reslung:<assignee>",
+// or "" with the reason it still counts as this worker's (or is unknown).
+func (m *Manager) hookDisposition(hook, name string) (string, string) {
+	issue, err := m.beads.Show(hook)
+	if err != nil {
+		if errors.Is(err, beads.ErrNotFound) {
+			return "", "hook_bead=" + hook + " status=missing"
+		}
+		return "", "hook_bead=" + hook + " status=lookup_error"
+	}
+	if issue == nil {
+		return "", "hook_bead=" + hook + " status=missing"
+	}
+	disposition, why := sourceLeftWorker(issue, name, m.assigneeID(name))
+	if disposition == "" {
+		return "", "hook_bead=" + hook + " status=" + issue.Status + why
+	}
+	return disposition, ""
+}
+
+// sourceLeftWorker reports how a source bead stopped being this worker's:
+// "terminal", "released" (unassigned and not hooked or in progress) or
+// "reslung:<assignee>" (assigned to a different polecat). "" means it is
+// still this worker's or its ownership cannot be told; why explains it.
+func sourceLeftWorker(source *beads.Issue, name, assignee string) (string, string) {
+	if source == nil {
+		return "", " (missing)"
+	}
+	if beads.IssueStatus(source.Status).IsTerminal() {
+		return "terminal", ""
+	}
+	owner := strings.TrimSpace(source.Assignee)
+	switch {
+	case owner == "":
+		switch beads.IssueStatus(source.Status) {
+		case beads.IssueStatusHooked, beads.StatusInProgress:
+			return "", fmt.Sprintf(" (status=%s, owner unknown)", source.Status)
+		}
+		return "released", ""
+	case owner == assignee:
+		return "", fmt.Sprintf(" (status=%s, assigned to this worker)", source.Status)
+	}
+	if i := strings.Index(owner, "/polecats/"); i > 0 {
+		other := owner[i+len("/polecats/"):]
+		if other != "" && !strings.Contains(other, "/") && owner != assignee {
+			return "reslung:" + owner, ""
+		}
+	}
+	return "", fmt.Sprintf(" (status=%s, assignee=%s)", source.Status, owner)
 }

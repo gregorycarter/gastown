@@ -578,6 +578,13 @@ type PolecatConfig struct {
 	// Values: "per_bead" (default), "every_n_beads:<N>", "never".
 	// Parsed by polecat.ParseTargetCleanPolicy.
 	TargetCleanPolicy string `json:"target_clean_policy,omitempty"`
+
+	// MaxIdleClean caps the idle, clean polecats per rig that may keep a live
+	// session (hq-0fjoiu). Beyond it, `gt polecat retire` (the daemon's
+	// retirement sweep) stops the least recently active idle sessions and
+	// retires those workers through the normal retirement checks.
+	// Unset: 3. Negative: no cap. Zero: keep no idle session.
+	MaxIdleClean *int `json:"max_idle_clean,omitempty"`
 }
 
 // ParseDurationOrDefault parses a Go duration string, returning fallback on error or empty input.

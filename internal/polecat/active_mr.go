@@ -106,6 +106,11 @@ type ActiveMRAssessment struct {
 	// released this hold: the work was re-dispatched (hq-plvxni).
 	ReassignedTo string
 
+	// ReslungTo is the other polecat the source bead is now assigned to: the
+	// work was re-slung, so this polecat's missing or terminal MR is not
+	// pending work of its own (hq-0fjoiu).
+	ReslungTo string
+
 	// MissingReleased records that the hold was dropped because the MR is
 	// definitively missing, old, the source is not this polecat's any more and
 	// its branch is pushed with a clean worktree (hq-plvxni).
@@ -175,6 +180,15 @@ func assessStaleActiveMR(reader IssueReader, in ActiveMRInput, result ActiveMRAs
 			result.Reason = ""
 			result.ReassignedTo = other
 			log.Printf("polecat: releasing active_mr=%s (status=%s) — source %s was re-dispatched: %s", result.ActiveMR, mrStatus, sourceIssue, why)
+			return result
+		} else if why != "" {
+			result.Reason += " " + why
+		}
+		if to, why := reslungSourceOwner(reader, in, sourceIssue, mrStatus, definitive); to != "" {
+			result.Pending = false
+			result.Reason = ""
+			result.ReslungTo = to
+			log.Printf("polecat: releasing active_mr=%s (status=%s) — source %s was re-slung to %s", result.ActiveMR, mrStatus, sourceIssue, to)
 			return result
 		} else if why != "" {
 			result.Reason += " " + why
@@ -476,4 +490,45 @@ func abandonedMissingActiveMR(reader IssueReader, in ActiveMRInput, sourceIssue,
 		}
 	}
 	return true, fmt.Sprintf("source %s (%s) not this polecat's, branch pushed and clean", sourceIssue, issue.Status)
+}
+
+// reslungSourceOwner returns the other polecat a source bead is assigned to
+// when the work was re-slung away from this polecat (hq-0fjoiu: raider and
+// thunder on 7 Dec), or "" with a diagnostic. The active_mr must already be
+// missing or terminal; a missing one must be definitive (beads.ErrNotFound).
+// The source must be assigned to a polecat other than this one, not hooked to
+// this one, and this polecat must hold no live MR for it. Any lookup error is
+// "". Callers have already applied RequireGitSafe.
+func reslungSourceOwner(reader IssueReader, in ActiveMRInput, sourceIssue, mrStatus string, definitive bool) (string, string) {
+	if sourceIssue == "" || !in.identityKnown() || reader == nil {
+		return "", ""
+	}
+	if mrStatus == "missing" && !definitive {
+		return "", ""
+	}
+	if strings.TrimSpace(in.HookBead) == sourceIssue {
+		return "", ""
+	}
+	issue, err := reader.Show(sourceIssue)
+	if err != nil || issue == nil {
+		return "", ""
+	}
+	owner := strings.TrimSpace(issue.Assignee)
+	if owner == "" || in.ownsWorker(owner) {
+		return "", ""
+	}
+	i := strings.Index(owner, "/polecats/")
+	if i <= 0 || owner[i+len("/polecats/"):] == "" || strings.Contains(owner[i+len("/polecats/"):], "/") {
+		return "", "" // not a polecat: a human or crew holds it, not a re-sling
+	}
+	if lister := sourceMRLister(reader, in); lister != nil {
+		mine, _, ok, why := liveSourceMRs(lister, in, sourceIssue)
+		if !ok {
+			return "", why
+		}
+		if len(mine) > 0 {
+			return "", fmt.Sprintf("source_mr=%s (this polecat's)", mine[0])
+		}
+	}
+	return owner, ""
 }

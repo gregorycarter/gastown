@@ -616,9 +616,21 @@ func buildPolecatCapacitySnapshot(townRoot string, classifyMRs bool) (polecatCap
 		if classifyMRs && len(lookupIDs) > 0 && schedulerCfg != nil && schedulerCfg.GetMaxPendingMRs(rigName) > 0 {
 			lookup = lookupActiveMRs(rigBeads, lookupIDs, mrOnRigDB(townRoot, rigPath))
 		}
-		missingMRs := confirmedMissingMRs(lookupIDs, lookup)
+		// hq-0fjoiu: a terminal or confirmed-missing active_mr releases the
+		// slot only when AssessActiveMR (the rule reuse, recovery and list
+		// use) says so: source terminal, re-dispatched, re-slung or abandoned
+		// with git safe. Counting every missing MR as released made capacity
+		// report reusable idle polecats that the reuse gate then refused, so
+		// sling allocated new directories instead. No lookup, no release.
+		verdicts := map[string]listActiveMRVerdict{}
+		if len(lookup.Found)+len(lookup.Missing) > 0 {
+			assessor := newListActiveMRAssessor(rigBeads, townRoot, rigPath, rigName)
+			assessor.lookup = func([]string) activeMRLookup { return lookup }
+			verdicts = assessListActiveMRs(assessor, rigPath, rigName, polecatNames, fieldsByName)
+		}
 		for _, name := range polecatNames {
-			applyAgentFieldsToCapacitySnapshotWithMR(&snapshot, rigName, name, fieldsByName[name], activeWork[name], sessions, missingMRs)
+			v := verdicts[name]
+			applyAgentFieldsToCapacitySnapshotWithVerdict(&snapshot, rigName, name, fieldsByName[name], activeWork[name], sessions, v.Released, v.Blocker)
 		}
 		if !classifyMRs {
 			continue
@@ -673,7 +685,14 @@ func applyAgentFieldsToCapacitySnapshot(snapshot *polecatCapacitySnapshot, rigNa
 // under the polecat lock from live git state.
 func applyAgentFieldsToCapacitySnapshotWithMR(snapshot *polecatCapacitySnapshot, rigName, polecatName string, fields *beads.AgentFields, activeWork *beads.Issue, sessions polecatSessionSet, missingMRs map[string]bool) string {
 	missing := fields != nil && missingMRs[strings.TrimSpace(fields.ActiveMR)]
-	item := buildPolecatInventoryItemWithMR(rigName, polecatName, fields, assessPolecatAssignedIssueWork(activeWork), sessions, missing)
+	return applyAgentFieldsToCapacitySnapshotWithVerdict(snapshot, rigName, polecatName, fields, activeWork, sessions, missing, "")
+}
+
+// applyAgentFieldsToCapacitySnapshotWithVerdict classifies the slot with the
+// list path's active_mr verdict (assessListActiveMRs): released drops the
+// hold, a non-empty blocker replaces "status=unknown".
+func applyAgentFieldsToCapacitySnapshotWithVerdict(snapshot *polecatCapacitySnapshot, rigName, polecatName string, fields *beads.AgentFields, activeWork *beads.Issue, sessions polecatSessionSet, released bool, blocker string) string {
+	item := buildPolecatInventoryItemWithMRBlocker(rigName, polecatName, fields, assessPolecatAssignedIssueWork(activeWork), sessions, released, blocker)
 	before := snapshot.capacityUsed
 	applyWorkstateDispositionToCapacitySnapshot(snapshot, item.State, item.Disposition)
 	// Only a session the snapshot saw running and still judged non-counting is
