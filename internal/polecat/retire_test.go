@@ -88,6 +88,9 @@ if 'show' in a:
  elif ident=='gt-task': print(json.dumps([{'id':ident,'status':m['sourceStatus'],'issue_type':'task','assignee':m.get('sourceAssignee','')}]))
  elif ident=='gt-mr': print(json.dumps([{'id':ident,'status':'blocked','labels':['gt:merge-request']}]))
  else: print('unknown issue',file=sys.stderr);sys.exit(1)
+elif 'comments' in a and 'add' in a:
+ m.setdefault('comments',[]).append({'id':str(len(m.get('comments',[]))+1),'issue_id':a[a.index('add')+1],'text':a[a.index('add')+2]});json.dump(m,open(p,'w'))
+elif 'comments' in a: print(json.dumps(m.get('comments',[])))
 elif 'list' in a: print(json.dumps(m['mrs'] if any('gt:merge-request' in x for x in a) else m['assigned']))
 elif 'update' in a:
  if '--description' in a: m['description']=a[a.index('--description')+1]

@@ -52,6 +52,9 @@ type Retirement struct {
 	// StaleWorkingHook is set when agent_state=working was accepted as done
 	// because the hook bead it names is terminal (hq-0fjoiu).
 	StaleWorkingHook string `json:"stale_working_hook,omitempty"`
+	// SourceNote reports the resume comment left on a released source whose
+	// work survives only on origin: "added", "present" or "failed: ...".
+	SourceNote string `json:"source_note,omitempty"`
 	// HookDisposition is that hook bead's "terminal", "released" or
 	// "reslung:<assignee>".
 	HookDisposition string `json:"hook_disposition,omitempty"`
@@ -443,6 +446,9 @@ func (m *Manager) RetireMerged(name string, dryRun bool) (Retirement, error) {
 	if r.HostFreeBefore != nil && r.HostFreeAfter != nil {
 		delta := *r.HostFreeAfter - *r.HostFreeBefore
 		r.HostFreeDelta = &delta
+	}
+	if r.PreservedBy == "origin_branch" && r.SourceDisposition == "released" {
+		r.SourceNote = m.noteRetiredBranchOnSource(r)
 	}
 	if err := m.resetAgentBeadForReuse(m.agentBeadID(name), "merged sandbox retired"); err != nil {
 		r.Reason = "sandbox removed; agent reset failed: " + err.Error()
@@ -848,4 +854,34 @@ func sourceLeftWorker(source *beads.Issue, name, assignee string) (string, strin
 		}
 	}
 	return "", fmt.Sprintf(" (status=%s, assignee=%s)", source.Status, owner)
+}
+
+// retiredBranchMarker tags the resume comment so it is added once per branch
+// and head.
+func retiredBranchMarker(branch, head string) string {
+	return "[gt-retire-branch " + branch + "@" + head + "]"
+}
+
+// noteRetiredBranchOnSource leaves one comment on a released (open,
+// unassigned, e.g. paused or held) source whose work now lives only on
+// origin, so the next worker resumes that branch instead of redoing the work
+// (review of hq-0fjoiu). Deduplicated by branch and head; a failure never
+// blocks retirement and is reported in the receipt.
+func (m *Manager) noteRetiredBranchOnSource(r Retirement) string {
+	marker := retiredBranchMarker(r.Branch, r.Head)
+	comments, err := m.beads.Comments(r.Source)
+	if err != nil {
+		return "failed: " + err.Error()
+	}
+	for _, c := range comments {
+		if strings.Contains(c.Text, marker) {
+			return "present"
+		}
+	}
+	text := fmt.Sprintf("Polecat %s/%s was retired with unlanded work preserved on origin: branch %s at %s. Resume from that branch rather than starting over. %s",
+		r.Rig, r.Worker, r.Branch, r.Head, marker)
+	if err := m.beads.AddComment(r.Source, text); err != nil {
+		return "failed: " + err.Error()
+	}
+	return "added"
 }

@@ -438,3 +438,44 @@ func TestFindIdlePolecatExcluding(t *testing.T) {
 		t.Fatalf("excluded candidate returned: %+v %v", p, err)
 	}
 }
+
+// Review of hq-0fjoiu: a released source whose work survives only on origin
+// gets one resume comment naming the branch and head.
+func TestRetireNotesPushedBranchOnReleasedSource(t *testing.T) {
+	f := newRetirementFixture(t)
+	useBareOrigin(t, f)
+	head := commitUnlanded(t, f, "paused")
+	pushWorkerBranch(t, f)
+	f.model["sourceStatus"] = "open"
+	f.model["comments"] = []any{}
+	f.save(t)
+	r, err := f.manager.RetireMerged("toast", false)
+	if err != nil || r.Status != "retired" || r.SourceNote != "added" {
+		t.Fatalf("%+v %v", r, err)
+	}
+	data, _ := os.ReadFile(f.modelFile)
+	var model map[string]any
+	if err := json.Unmarshal(data, &model); err != nil {
+		t.Fatal(err)
+	}
+	comments, _ := model["comments"].([]any)
+	if len(comments) != 1 {
+		t.Fatalf("comments: %v", comments)
+	}
+	text := comments[0].(map[string]any)["text"].(string)
+	if !strings.Contains(text, fixtureBranch) || !strings.Contains(text, head) || !strings.Contains(text, retiredBranchMarker(fixtureBranch, head)) {
+		t.Fatalf("comment: %q", text)
+	}
+	// Deduplicated on the marker.
+	if got := f.manager.noteRetiredBranchOnSource(r); got != "present" {
+		t.Fatalf("second note: %q", got)
+	}
+}
+
+func TestRetireDoesNotNoteTerminalOrMergedSources(t *testing.T) {
+	f := newRetirementFixture(t) // merged, source closed
+	r, err := f.manager.RetireMerged("toast", false)
+	if err != nil || r.Status != "retired" || r.SourceNote != "" {
+		t.Fatalf("%+v %v", r, err)
+	}
+}

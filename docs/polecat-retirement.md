@@ -22,7 +22,10 @@ patch equivalence, or (hq-0fjoiu) HEAD must be exactly the live tip of the
 worker's branch on origin (checked with ls-remote, not a tracking ref). The
 source must be terminal, or released (open and unassigned), or re-slung to a
 different polecat; the receipt records `preserved_by`, `remote_branch`, `head`
-and `source_disposition`, so pushed work can be recovered from origin. Work that
+and `source_disposition`, so pushed work can be recovered from origin. When the
+source is released (open and unassigned, e.g. paused or held), retirement also
+leaves one comment on it naming the branch and head, deduplicated, so the next
+worker resumes that branch instead of redoing the work. Work that
 is neither on the target nor pushed at HEAD keeps the refusal "commits not
 represented on <target>". Unknown database/session/Git state keeps the
 directory. Empty leftover directories use the same lifecycle checks.
