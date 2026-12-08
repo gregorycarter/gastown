@@ -212,6 +212,13 @@ requires pre-landing < landed <= fetched target and that the submitted delta
 on --pre-landing-base gives exactly landed's tree, instead of re-merging it onto
 a tip that also holds later batch members (kasb-6fa8o).
 
+An MR with no submitted commit_sha (operator and no-head MRs) is proved by a
+landed sha instead (hq-nd0bpp): --landed or --mechanical-landing if given, else
+the newest "LANDED <mr> ... -> <target> <sha>" line in <town>/logs/<rig>_land.log,
+else the newest commit on the target naming the source bead. The sha must be on
+the freshly fetched target; if none verifies, post-merge refuses. Its branch is
+kept (there is no submitted head to lease the delete on).
+
 Examples:
   gt mq post-merge gastown gt-mr-abc123
   gt mq post-merge gastown gt-mr-abc123 --skip-branch-delete`,
@@ -247,6 +254,7 @@ type mqPostMergeBranchCleanup struct {
 	AlreadyGone   bool
 	RemoteDeleted bool
 	LocalDeleted  bool
+	NoHead        bool // no submitted commit_sha: nothing to lease the delete on (hq-nd0bpp)
 }
 
 var mqStatusCmd = &cobra.Command{
@@ -626,6 +634,8 @@ func runMQPostMerge(_ *cobra.Command, args []string) error {
 		fmt.Printf("  %s Branch delete disabled by config\n", style.Dim.Render("○"))
 	} else if branchCleanup.OpenPR {
 		fmt.Printf("  %s Skipping remote branch delete for %s: open PR exists (gas-fk4)\n", style.Dim.Render("○"), mr.Branch)
+	} else if branchCleanup.NoHead {
+		fmt.Printf("  %s Branch kept: no submitted commit_sha to delete it at: %s\n", style.Dim.Render("○"), mr.Branch)
 	} else if branchCleanup.AlreadyGone {
 		fmt.Printf("  %s Remote branch already absent: %s\n", style.Dim.Render("○"), mr.Branch)
 	} else if branchCleanup.RemoteDeleted {
@@ -648,7 +658,7 @@ func runVerifiedMQPostMergeWithBase(mgr mqPostMergeManager, rigPath string, rigG
 	if err != nil {
 		return nil, mqPostMergeBranchCleanup{}, err
 	}
-	if err := verifyMQPostMergeProofWithBase(rigGit, mr, preLandingBase); err != nil {
+	if err := verifyMQPostMergeProofAt(rigGit, rigPath, mr, preLandingBase); err != nil {
 		return nil, mqPostMergeBranchCleanup{}, err
 	}
 
@@ -666,6 +676,12 @@ func verifyMQPostMergeProof(rigGit mqPostMergeGit, mr *refinery.MergeRequest) er
 }
 
 func verifyMQPostMergeProofWithBase(rigGit mqPostMergeGit, mr *refinery.MergeRequest, preLandingBase string) error {
+	return verifyMQPostMergeProofAt(rigGit, "", mr, preLandingBase)
+}
+
+// verifyMQPostMergeProofAt is verifyMQPostMergeProofWithBase with the rig path,
+// which locates the lander's log for an MR that recorded no submitted head.
+func verifyMQPostMergeProofAt(rigGit mqPostMergeGit, rigPath string, mr *refinery.MergeRequest, preLandingBase string) error {
 	if mr == nil {
 		return fmt.Errorf("merge proof failed: merge request is missing")
 	}
@@ -678,7 +694,14 @@ func verifyMQPostMergeProofWithBase(rigGit mqPostMergeGit, mr *refinery.MergeReq
 	}
 	commit := strings.TrimSpace(mr.CommitSHA)
 	if commit == "" {
-		return fmt.Errorf("merge proof failed for MR %s: missing submitted commit_sha", mr.ID)
+		// hq-nd0bpp: operator and no-head MRs record no submitted head. Prove
+		// the landing from a landed sha instead, or keep refusing.
+		landedSHA, err := verifyNoHeadMQPostMergeLanding(rigGit, rigPath, mr, target)
+		if err != nil {
+			return fmt.Errorf("merge proof failed for MR %s: missing submitted commit_sha and %w", mr.ID, err)
+		}
+		mr.MergeCommit = landedSHA
+		return nil
 	}
 	landed := strings.TrimSpace(mqPostMergeLanded)
 	if landed != "" && (preLandingBase == "" || mqPostMergeMechanicalLanding != "") {
@@ -752,7 +775,11 @@ func cleanupMQPostMergeBranch(rigPath string, rigGit mqPostMergeGit, mr *refiner
 
 	expectedHead := strings.TrimSpace(mr.CommitSHA)
 	if expectedHead == "" {
-		return cleanup, fmt.Errorf("remote branch delete %s: missing submitted commit_sha", cleanup.Branch)
+		// hq-nd0bpp: a no-head MR was proved by its landed sha; with no
+		// submitted head there is nothing to lease the delete on, so keep the
+		// branch instead of failing after the MR and source were closed.
+		cleanup.NoHead = true
+		return cleanup, nil
 	}
 
 	// Deleting a branch with an open PR causes GitHub to auto-close the PR as
