@@ -36,6 +36,14 @@ type MergeRequest struct {
 	// CommitSHA is the source branch tip submitted to the queue.
 	CommitSHA string `json:"commit_sha,omitempty"`
 
+	// AdoptedHead is set only by `gt mq post-merge --submitted-head` after the
+	// strict landing proof passed on a lander-supplied head for an MR that
+	// records no commit_sha (operator/no-head MRs, hq-nd0bpp). CommitSHA stays
+	// empty. The terminal close then requires the MR bead's commit_sha to be
+	// still empty, so a head recorded after the proof is never closed on it.
+	// In memory only: never persisted to the MR bead.
+	AdoptedHead string `json:"-"`
+
 	// PRURL/PRNumber record the authoritative PR identity when available.
 	PRURL    string `json:"pr_url,omitempty"`
 	PRNumber int    `json:"pr_number,omitempty"`

@@ -189,6 +189,18 @@ func validateTerminalMRCloseSnapshot(mrID string, fields *beads.MRFields, expect
 			return fmt.Errorf("MR %s changed after merge proof: %s=%q, verified %q", mrID, check.name, got, want)
 		}
 	}
+	// hq-nd0bpp: a no-head MR was proved on the head the lander landed, not on a
+	// recorded one. It closes only while it still records no head: a `gt done`
+	// that wrote commit_sha after the proof means that proof was not about the
+	// MR's submission any more.
+	if adopted := strings.TrimSpace(expected.AdoptedHead); adopted != "" {
+		if strings.TrimSpace(expected.CommitSHA) != "" {
+			return fmt.Errorf("MR %s: adopted head %s on an MR that records commit_sha %q", mrID, adopted, strings.TrimSpace(expected.CommitSHA))
+		}
+		if got := strings.TrimSpace(fields.CommitSHA); got != "" {
+			return fmt.Errorf("MR %s changed after merge proof: MR recorded a head after the proof (commit_sha=%q; proof ran on the lander's head %s)", mrID, got, adopted)
+		}
+	}
 	return nil
 }
 

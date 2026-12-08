@@ -239,15 +239,18 @@ type mqPostMergeGit interface {
 }
 
 type mqPostMergeBranchCleanup struct {
-	Branch        string
-	NoBranch      bool
-	Skipped       bool
-	Partial       bool // partial MR: the worker continues on this branch
-	Disabled      bool
-	OpenPR        bool
-	AlreadyGone   bool
-	RemoteDeleted bool
-	LocalDeleted  bool
+	Branch   string
+	NoBranch bool
+	Skipped  bool
+	// NoRecordedHead: the MR was proved on an adopted lander head (hq-nd0bpp);
+	// there is no submitter-recorded head to lease the delete on, so it is kept.
+	NoRecordedHead bool
+	Partial        bool // partial MR: the worker continues on this branch
+	Disabled       bool
+	OpenPR         bool
+	AlreadyGone    bool
+	RemoteDeleted  bool
+	LocalDeleted   bool
 }
 
 var mqStatusCmd = &cobra.Command{
@@ -622,6 +625,8 @@ func runMQPostMerge(_ *cobra.Command, args []string) error {
 		fmt.Printf("  %s No branch name in MR (skipping branch delete)\n", style.Dim.Render("○"))
 	} else if branchCleanup.Skipped {
 		fmt.Printf("  %s Branch delete skipped (--skip-branch-delete)\n", style.Dim.Render("○"))
+	} else if branchCleanup.NoRecordedHead {
+		fmt.Printf("  %s Branch kept: MR records no head; proved on the lander's head (hq-nd0bpp)\n", style.Dim.Render("○"))
 	} else if branchCleanup.Partial {
 		fmt.Printf("  %s Branch kept for the worker (partial submission): %s\n", style.Dim.Render("○"), mr.Branch)
 	} else if branchCleanup.Disabled {
@@ -650,12 +655,17 @@ func runVerifiedMQPostMergeWithBase(mgr mqPostMergeManager, rigPath string, rigG
 	if err != nil {
 		return nil, mqPostMergeBranchCleanup{}, err
 	}
-	if err := adoptLanderSubmittedHead(mr, mqPostMergeSubmittedHead, preLandingBase); err != nil {
+	adoptedHead, err := adoptLanderSubmittedHead(mr, mqPostMergeSubmittedHead, preLandingBase)
+	if err != nil {
 		return nil, mqPostMergeBranchCleanup{}, err
 	}
-	if err := verifyMQPostMergeProofWithBase(rigGit, mr, preLandingBase); err != nil {
+	if err := verifyMQPostMergeProofWithBase(rigGit, mr, preLandingBase, adoptedHead); err != nil {
 		return nil, mqPostMergeBranchCleanup{}, err
 	}
+	// The proof passed on the adopted head. Record that on the in-memory
+	// snapshot only (CommitSHA stays empty), so the terminal close requires the
+	// MR bead to still record no head (hq-nd0bpp).
+	mr.AdoptedHead = adoptedHead
 
 	result, err := mgr.PostMergeMR(mr)
 	if err != nil {
@@ -666,32 +676,43 @@ func runVerifiedMQPostMergeWithBase(mgr mqPostMergeManager, rigPath string, rigG
 	return result, branchCleanup, err
 }
 
-// adoptLanderSubmittedHead fills a missing submitted commit_sha with the head the lander actually
-// landed (hq-nd0bpp). Operator and no-head MRs record no commit_sha, so post-merge refused them and
-// their landed source beads stayed in_progress. It changes nothing when the MR records a head, it
-// needs --pre-landing-base so the strict series proof always runs, and it never infers a head from
-// logs or commit messages: the proof that follows is exactly the one a recorded head would get.
-func adoptLanderSubmittedHead(mr *refinery.MergeRequest, head, preLandingBase string) error {
+// adoptLanderSubmittedHead returns the head the lander actually landed, for an MR
+// that records no commit_sha (operator/no-head MRs, hq-nd0bpp), or "" when
+// nothing is adopted. Operator and no-head MRs record no commit_sha, so
+// post-merge refused them and their landed source beads stayed in_progress.
+// It adopts nothing when the MR records a head; it needs --pre-landing-base so
+// the strict series proof always runs; it accepts only a full lowercase 40-hex
+// SHA; and it never infers a head from logs or commit messages. The MR's
+// CommitSHA is never changed: the adopted head is passed to the proof as its
+// own value, and the close checks that the bead still records no head.
+func adoptLanderSubmittedHead(mr *refinery.MergeRequest, head, preLandingBase string) (string, error) {
 	head = strings.TrimSpace(head)
 	if mr == nil || head == "" || strings.TrimSpace(mr.CommitSHA) != "" {
-		return nil
+		return "", nil
 	}
 	if strings.TrimSpace(preLandingBase) == "" {
-		return fmt.Errorf("merge proof failed for MR %s: --submitted-head needs --pre-landing-base", mr.ID)
+		return "", fmt.Errorf("merge proof failed for MR %s: --submitted-head needs --pre-landing-base", mr.ID)
 	}
-	if len(head) != 40 || strings.Trim(head, "0123456789abcdef") != "" {
-		return fmt.Errorf("merge proof failed for MR %s: --submitted-head must be a full lowercase 40-hex commit SHA, got %q", mr.ID, head)
+	if !isFullLowerHexSHA(head) {
+		return "", fmt.Errorf("merge proof failed for MR %s: --submitted-head must be a full lowercase 40-hex commit SHA, got %q", mr.ID, head)
 	}
 	fmt.Fprintf(os.Stderr, "post-merge: MR %s records no submitted commit_sha; proving the lander's landed head %s (hq-nd0bpp)\n", mr.ID, head)
-	mr.CommitSHA = head
-	return nil
+	return head, nil
+}
+
+func isFullLowerHexSHA(s string) bool {
+	return len(s) == 40 && strings.Trim(s, "0123456789abcdef") == ""
 }
 
 func verifyMQPostMergeProof(rigGit mqPostMergeGit, mr *refinery.MergeRequest) error {
-	return verifyMQPostMergeProofWithBase(rigGit, mr, "")
+	return verifyMQPostMergeProofWithBase(rigGit, mr, "", "")
 }
 
-func verifyMQPostMergeProofWithBase(rigGit mqPostMergeGit, mr *refinery.MergeRequest, preLandingBase string) error {
+// verifyMQPostMergeProofWithBase proves the MR's submitted head landed. The
+// submitted head is mr.CommitSHA; adoptedHead (from adoptLanderSubmittedHead)
+// stands in for it ONLY when the MR records none, and every use of the
+// submitted head below (fetch, receipts, mechanical proof, errors) uses it.
+func verifyMQPostMergeProofWithBase(rigGit mqPostMergeGit, mr *refinery.MergeRequest, preLandingBase, adoptedHead string) error {
 	if mr == nil {
 		return fmt.Errorf("merge proof failed: merge request is missing")
 	}
@@ -703,6 +724,18 @@ func verifyMQPostMergeProofWithBase(rigGit mqPostMergeGit, mr *refinery.MergeReq
 		return fmt.Errorf("merge proof failed for MR %s: source branch %s matches target branch", mr.ID, source)
 	}
 	commit := strings.TrimSpace(mr.CommitSHA)
+	if adopted := strings.TrimSpace(adoptedHead); adopted != "" {
+		// Defence in depth: the same guards as adoptLanderSubmittedHead.
+		switch {
+		case commit != "":
+			return fmt.Errorf("merge proof failed for MR %s: adopted head %s on an MR that records commit_sha %s", mr.ID, adopted, commit)
+		case strings.TrimSpace(preLandingBase) == "":
+			return fmt.Errorf("merge proof failed for MR %s: --submitted-head needs --pre-landing-base", mr.ID)
+		case !isFullLowerHexSHA(adopted):
+			return fmt.Errorf("merge proof failed for MR %s: --submitted-head must be a full lowercase 40-hex commit SHA, got %q", mr.ID, adopted)
+		}
+		commit = adopted
+	}
 	if commit == "" {
 		return fmt.Errorf("merge proof failed for MR %s: missing submitted commit_sha", mr.ID)
 	}
@@ -762,6 +795,15 @@ func cleanupMQPostMergeBranch(rigPath string, rigGit mqPostMergeGit, mr *refiner
 	}
 	if skipBranchDelete {
 		cleanup.Skipped = true
+		return cleanup, nil
+	}
+	// hq-nd0bpp: an adopted head is only what the lander fetched, not a head the
+	// submitter recorded, and operator branches are often kept and reused. Keep
+	// the branch rather than lease a delete on it. Before adoption these MRs never
+	// reached this point (post-merge refused them), so nothing that used to be
+	// deleted is kept now; kasb also passes --skip-branch-delete.
+	if strings.TrimSpace(mr.CommitSHA) == "" && strings.TrimSpace(mr.AdoptedHead) != "" {
+		cleanup.NoRecordedHead = true
 		return cleanup, nil
 	}
 	// A partial MR's worker keeps working on this branch. Deleting it would
