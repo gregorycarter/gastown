@@ -25,7 +25,8 @@ func init() {
 	command := &cobra.Command{Use: "retire [rig]", Short: "Retire dormant merged sandboxes and empty completed directories", Args: cobra.MaximumNArgs(1),
 		Long: "Release completed polecat directories after checking source closure, target merge proof, sessions, assignments, MRs, dirty files and stashes. Preserve agent identity, branches and test receipts. Never runs wisp GC. Includes parked rigs without starting agents or dispatching work.\n\n" +
 			"Work not on the target is accepted only when HEAD is exactly the live tip of the worker's branch on origin and the source bead is terminal, released (unassigned) or re-slung to another polecat; the branch and head are recorded in the receipt.\n\n" +
-			"polecat.max_idle_clean (town settings; off by default, e.g. 3 to enable): when more idle, clean done/idle workers than that keep a live session, the excess sessions longest at their idle prompt (no window output for 10 minutes) are stopped and those workers retired through the same checks.",
+			"polecat.max_idle_clean (town settings; off by default, e.g. 3 to enable): when more idle, clean done/idle workers than that keep a live session, the excess sessions longest at their idle prompt (no window output for 10 minutes) are stopped and those workers retired through the same checks.\n\n" +
+			"Before a sandbox is archived, docker compose projects whose every container was started inside it are stopped (docker compose -p <project> stop: containers and volumes kept). Shared projects (the rig-named default project, kasb-dev-infra, preflight/candidate/staging-journey stacks) are never touched; docker errors are logged and never block retirement.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if all == (len(args) == 1) {
 				return fmt.Errorf("provide one rig or --all")

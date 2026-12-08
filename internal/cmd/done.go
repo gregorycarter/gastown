@@ -194,6 +194,23 @@ var newDoneSessionKiller = func() doneSessionKiller {
 
 var updateAgentStateOnDoneFn = updateAgentStateOnDone
 
+// stopDoneComposeProjects stops the finishing polecat's compose projects
+// (hq-tlcp6f); tests replace it.
+var stopDoneComposeProjects = func(townRoot, rigName, polecatName, issueID string) {
+	polecat.StopComposeForPolecat(townRoot, rigName, polecatName, []string{issueID}, polecat.StderrComposeLogf)
+}
+
+// stopComposeAfterDone stops the compose projects of a polecat that completed
+// cleanly. Escalated, deferred or failed submissions keep their stacks for
+// recovery; retirement stops them later.
+func stopComposeAfterDone(exitType string, pushFailed, mrFailed bool, townRoot, rigName, polecatName, issueID string) bool {
+	if exitType != ExitCompleted || pushFailed || mrFailed || townRoot == "" || rigName == "" || polecatName == "" {
+		return false
+	}
+	stopDoneComposeProjects(townRoot, rigName, polecatName, issueID)
+	return true
+}
+
 func updateAgentStateAfterSubmission(cwd, townRoot, exitType, issueID string, pushFailed, mrFailed bool) error {
 	if !shouldUpdateAgentStateOnDone(pushFailed, mrFailed) {
 		style.PrintWarning("skipping agent cleanup because push or MR submission failed")
@@ -2280,6 +2297,10 @@ notifyWitness:
 			mergeStrategy = convoyInfo.MergeStrategy
 		}
 		retirePolecat = blockedCheckpoint || shouldRetirePolecatSessionAfterDone(exitType, mergeStrategy, pushFailed, mrFailed)
+		// hq-tlcp6f: a clean completion stops the docker compose stacks this
+		// polecat started (stop, not down: reversible). Recovery exits keep
+		// theirs. Best effort with short timeouts; never fails gt done.
+		stopComposeAfterDone(exitType, pushFailed, mrFailed, townRoot, rigName, polecatName, issueID)
 		if retirePolecat {
 			fmt.Printf("%s Polecat session retiring after durable handoff\n", style.Bold.Render("✓"))
 		} else {

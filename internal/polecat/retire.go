@@ -58,6 +58,9 @@ type Retirement struct {
 	// HookDisposition is that hook bead's "terminal", "released" or
 	// "reslung:<assignee>".
 	HookDisposition string `json:"hook_disposition,omitempty"`
+	// ComposeStopped lists the docker compose projects started in the
+	// sandbox that retirement stopped before archiving it (hq-tlcp6f).
+	ComposeStopped string `json:"compose_stopped,omitempty"`
 }
 
 // targetCleanCounterName is the one gt-written file allowed beside the
@@ -404,6 +407,18 @@ func (m *Manager) RetireMerged(name string, dryRun bool) (Retirement, error) {
 	}
 	if fresh != r || latest == nil || agent.Description != latest.Description {
 		return r, fmt.Errorf("retirement facts changed; preserving sandbox")
+	}
+	// hq-tlcp6f: stop the compose stacks this polecat started before its
+	// sandbox is archived, so no running stack writes into bind mounts
+	// mid-copy. Best effort; a docker failure never blocks retirement.
+	if !r.Empty {
+		r.ComposeStopped = composeStopSummary(stopComposeFn(ComposeStopOptions{
+			TownRoot:   filepath.Dir(m.rig.Path),
+			Rig:        m.rig.Name,
+			Polecat:    name,
+			PolecatDir: m.polecatDir(name),
+			BeadIDs:    retirementBeadIDs(r, agent),
+		}))
 	}
 	archive := filepath.Join(m.rig.Path, ".runtime", "polecat-retirements", name, time.Now().UTC().Format("20060102T150405.000000000Z"))
 	if err := os.MkdirAll(archive, 0700); err != nil {
@@ -889,4 +904,27 @@ func (m *Manager) noteRetiredBranchOnSource(r Retirement) string {
 		return "failed: " + err.Error()
 	}
 	return "added"
+}
+
+// retirementBeadIDs are the beads a retiring polecat's compose projects may be
+// named after: the retirement's source and the agent's current and last
+// hooked beads (hq-tlcp6f).
+func retirementBeadIDs(r Retirement, agent *beads.Issue) []string {
+	var ids []string
+	seen := map[string]bool{}
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id != "" && !strings.EqualFold(id, "null") && !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	add(r.Source)
+	if agent != nil {
+		if f := beads.ParseAgentFields(agent.Description); f != nil {
+			add(f.HookBead)
+			add(f.LastSourceIssue)
+		}
+	}
+	return ids
 }
