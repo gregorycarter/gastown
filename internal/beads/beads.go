@@ -571,6 +571,32 @@ type Beads struct {
 	// and forIssueID() skip ResolveRoutingTarget and operate against
 	// beadsDir directly.
 	noRoute bool
+
+	// ctx, when set (WithContext), bounds every bd subprocess this wrapper
+	// runs in addition to the per-call timeout (hq-rosbhc).
+	ctx context.Context
+}
+
+// WithContext returns a copy of b whose bd subprocesses are also cancelled
+// when ctx is done, so a caller can put one deadline on a group of reads
+// (hq-rosbhc: gt polecat list bounds its active_mr assessment per pass).
+func (b *Beads) WithContext(ctx context.Context) *Beads {
+	return &Beads{
+		workDir:    b.workDir,
+		beadsDir:   b.beadsDir,
+		isolated:   b.isolated,
+		serverPort: b.serverPort,
+		store:      b.store,
+		noRoute:    b.noRoute,
+		ctx:        ctx,
+	}
+}
+
+func (b *Beads) parentContext() context.Context {
+	if b.ctx != nil {
+		return b.ctx
+	}
+	return context.Background()
 }
 
 // New creates a new Beads wrapper for the given directory.
@@ -806,7 +832,7 @@ func (b *Beads) runWithStdin(stdinData []byte, args ...string) (_ []byte, retErr
 	// Bound the subprocess runtime so a slow Dolt response doesn't leave bd
 	// blocking forever (under memory pressure that invites Jetsam SIGKILL).
 	// The context covers both the initial attempt and the --flat retry.
-	ctx, cancel := context.WithTimeout(context.Background(), resolveBdSubprocessTimeout())
+	ctx, cancel := context.WithTimeout(b.parentContext(), resolveBdSubprocessTimeout())
 	defer cancel()
 
 	// Always explicitly set BEADS_DIR to prevent inherited env vars from
@@ -881,7 +907,7 @@ func (b *Beads) runWithRouting(args ...string) (_ []byte, retErr error) { //noli
 	fullArgs := MaybePrependAllowStaleWithEnv(runEnv, args)
 
 	// Bound subprocess runtime — see bdSubprocessTimeout doc comment.
-	ctx, cancel := context.WithTimeout(context.Background(), resolveBdSubprocessTimeout())
+	ctx, cancel := context.WithTimeout(b.parentContext(), resolveBdSubprocessTimeout())
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "bd", fullArgs...) //nolint:gosec // G204: bd is a trusted internal tool

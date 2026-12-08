@@ -2641,12 +2641,20 @@ func (m *Manager) workstateInput(name string, state State, issue string, screen 
 	activeMRSafe := true
 	sourceTerminal := sourceHint != "" && m.assignedBeadTerminal(sourceHint)
 	if activeMR != "" {
-		assessment := AssessActiveMR(m.beads, ActiveMRInput{
+		// hq-rosbhc: a screen shares its bead reads across candidates; a
+		// decision that acts (screen == nil) reads live.
+		var reader IssueReader = m.beads
+		var townReader IssueReader = m.agentBeads()
+		if screen != nil {
+			reader = screen.rigIssueReader(m.beads)
+			townReader = screen.townIssueReader(m.agentBeads())
+		}
+		assessment := AssessActiveMR(reader, ActiveMRInput{
 			ActiveMR:            activeMR,
 			SourceIssueHint:     sourceHint,
 			RequireGitSafe:      true,
 			GitSafe:             gitSafe,
-			TownReader:          m.agentBeads(),
+			TownReader:          townReader,
 			CompletionTime:      completionTime,
 			PhantomReleaseAfter: m.phantomMRAge(),
 			// hq-plvxni: identity for the moved-on (re-dispatched or

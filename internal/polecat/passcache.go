@@ -1,6 +1,7 @@
 package polecat
 
 import (
+	"errors"
 	"strings"
 	"sync"
 
@@ -38,6 +39,11 @@ type rigPassCache struct {
 	refused  map[string]bool         // reuse refused by the live gate this pass
 	mrIndex  *mrBranchIndex
 	tips     map[string]*remoteTipSnapshot // keyed by ls-remote target
+
+	// hq-rosbhc: the active_mr assessment's reads (MR, source bead, the
+	// source's live MRs), shared by every polecat a screen looks at.
+	rigReads  *issueReadCache // the rig database (Manager.beads)
+	townReads *issueReadCache // the town database (agent beads)
 }
 
 type screenResult struct {
@@ -113,10 +119,12 @@ func (p *passCache) rig(rigPath string) *rigPassCache {
 
 func newRigPassCache() *rigPassCache {
 	return &rigPassCache{
-		polecats: make(map[string]*Polecat),
-		verdicts: make(map[string]screenResult),
-		refused:  make(map[string]bool),
-		tips:     make(map[string]*remoteTipSnapshot),
+		polecats:  make(map[string]*Polecat),
+		verdicts:  make(map[string]screenResult),
+		refused:   make(map[string]bool),
+		tips:      make(map[string]*remoteTipSnapshot),
+		rigReads:  newIssueReadCache(),
+		townReads: newIssueReadCache(),
 	}
 }
 
@@ -137,6 +145,10 @@ func InvalidatePassPolecat(rigPath, name string) {
 			delete(r.verdicts, key)
 		}
 	}
+	// A sling changed bead and MR state: the next screen reads it afresh
+	// (once per screen, not once per polecat).
+	r.rigReads = newIssueReadCache()
+	r.townReads = newIssueReadCache()
 }
 
 // InvalidatePassPolecatAllRigs drops a polecat name from every rig's cache.
@@ -365,4 +377,133 @@ func (r *rigPassCache) cachedList(names []string, load func(string) (*Polecat, e
 	}
 	r.mu.Unlock()
 	return results
+}
+
+// hq-rosbhc: the reuse screen ran AssessActiveMR once per candidate against
+// the live bd client. For a candidate whose active_mr is terminal or missing
+// that is a Show of the MR, two or three Shows of its source bead and up to
+// three FindPendingMRsForIssue calls, each listing the merge requests in
+// three statuses (and again when the result is empty): about 20 bd calls per
+// polecat. The screen now reads through issueReadCache: each bead is shown
+// at most once per screen/pass and the rig's live merge requests are listed
+// once, whatever the number of candidates. Screening only: the live reuse
+// gate (screen == nil) still reads everything fresh under the polecat lock.
+
+// screenReadSource is what the cache reads through; *beads.Beads has both.
+type screenReadSource interface {
+	Show(id string) (*beads.Issue, error)
+	ListMergeRequests(opts beads.ListOptions) ([]*beads.Issue, error)
+}
+
+type issueReadCache struct {
+	mu    sync.Mutex
+	shows map[string]*showRead
+	live  *liveMRRead
+}
+
+type showRead struct {
+	once  sync.Once
+	issue *beads.Issue
+	err   error
+}
+
+type liveMRRead struct {
+	once sync.Once
+	mrs  []*beads.Issue
+	err  error
+}
+
+func newIssueReadCache() *issueReadCache {
+	return &issueReadCache{shows: make(map[string]*showRead)}
+}
+
+// screenIssueReader implements IssueReader and SourceMRLister for
+// AssessActiveMR from an issueReadCache.
+type screenIssueReader struct {
+	src   screenReadSource
+	cache *issueReadCache
+}
+
+func (s *screenCache) rigIssueReader(src screenReadSource) *screenIssueReader {
+	s.rig.mu.Lock()
+	defer s.rig.mu.Unlock()
+	return &screenIssueReader{src: src, cache: s.rig.rigReads}
+}
+
+func (s *screenCache) townIssueReader(src screenReadSource) *screenIssueReader {
+	s.rig.mu.Lock()
+	defer s.rig.mu.Unlock()
+	return &screenIssueReader{src: src, cache: s.rig.townReads}
+}
+
+// Show returns the memoised read of id. A found issue or beads.ErrNotFound is
+// kept; any other error is returned and dropped, so the next caller retries.
+func (r *screenIssueReader) Show(id string) (*beads.Issue, error) {
+	id = strings.TrimSpace(id)
+	c := r.cache
+	c.mu.Lock()
+	e := c.shows[id]
+	if e == nil {
+		e = &showRead{}
+		c.shows[id] = e
+	}
+	c.mu.Unlock()
+	e.once.Do(func() { e.issue, e.err = r.src.Show(id) })
+	if e.err != nil && !errors.Is(e.err, beads.ErrNotFound) {
+		c.mu.Lock()
+		if c.shows[id] == e {
+			delete(c.shows, id)
+		}
+		c.mu.Unlock()
+	}
+	if e.issue != nil {
+		copied := *e.issue
+		return &copied, e.err
+	}
+	return nil, e.err
+}
+
+// FindPendingMRsForIssue answers beads.FindPendingMRsForIssue from one
+// listing of the rig's live (blocked, in_progress, open) merge requests.
+func (r *screenIssueReader) FindPendingMRsForIssue(issueID string) ([]*beads.Issue, error) {
+	c := r.cache
+	c.mu.Lock()
+	l := c.live
+	if l == nil {
+		l = &liveMRRead{}
+		c.live = l
+	}
+	c.mu.Unlock()
+	l.once.Do(func() {
+		seen := map[string]bool{}
+		for _, status := range []string{"blocked", "in_progress", "open"} {
+			issues, err := r.src.ListMergeRequests(beads.ListOptions{Status: status, Label: "gt:merge-request"})
+			if err != nil {
+				l.mrs, l.err = nil, err
+				return
+			}
+			for _, issue := range issues {
+				if issue != nil && !seen[issue.ID] {
+					seen[issue.ID] = true
+					l.mrs = append(l.mrs, issue)
+				}
+			}
+		}
+	})
+	if l.err != nil {
+		c.mu.Lock()
+		if c.live == l {
+			c.live = nil
+		}
+		c.mu.Unlock()
+		return nil, l.err
+	}
+	var out []*beads.Issue
+	for _, mr := range l.mrs {
+		if beads.MatchesMRSourceIssue(mr.Description, issueID) {
+			copied := *mr
+			out = append(out, &copied)
+		}
+	}
+	return out, nil
 }

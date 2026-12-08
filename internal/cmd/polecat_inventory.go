@@ -1,12 +1,14 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/steveyegge/gastown/internal/beads"
 	"github.com/steveyegge/gastown/internal/git"
@@ -435,6 +437,43 @@ func assessListActiveMRs(a listActiveMRAssessor, rigPath, rigName string, poleca
 		}
 	}
 	return out
+}
+
+// listActiveMRAssessDeadline bounds one pass's active_mr assessment
+// (hq-rosbhc). The assessment is three batched bd reads in every pass,
+// whatever the number of polecats, but one of them blocked behind a slow Dolt
+// server three times on 8 Dec and `gt polecat list --json` passed its
+// caller's 90 s limit. Tests shorten it.
+var listActiveMRAssessDeadline = 20 * time.Second
+
+// assessListActiveMRsBounded runs assessListActiveMRs under the per-pass
+// deadline (no later than parent's own). newAssessor receives the pass
+// context: build its bd client with beads.WithContext so every read it makes
+// is cancelled at the deadline. When the deadline passes, the pass returns no
+// verdicts and degraded=true. Each polecat then keeps the plain status
+// without MR detail (status=unknown, the view before hq-0fjoiu); a released
+// hold is never reported from a cut-short pass. With no timeout the verdicts
+// are exactly assessListActiveMRs's.
+func assessListActiveMRsBounded(parent context.Context, newAssessor func(ctx context.Context) listActiveMRAssessor, rigPath, rigName string, polecatNames []string, fieldsByName map[string]*beads.AgentFields) (map[string]listActiveMRVerdict, bool) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, listActiveMRAssessDeadline)
+	defer cancel()
+	done := make(chan map[string]listActiveMRVerdict, 1)
+	go func() {
+		done <- assessListActiveMRs(newAssessor(ctx), rigPath, rigName, polecatNames, fieldsByName)
+	}()
+	select {
+	case verdicts := <-done:
+		// A read cancelled at the deadline looks like a lookup error, which
+		// would show as a blocker: fall back instead.
+		if ctx.Err() == nil {
+			return verdicts, false
+		}
+	case <-ctx.Done():
+	}
+	return map[string]listActiveMRVerdict{}, true
 }
 
 // batchIssueReader answers AssessActiveMR from per-rig batched reads instead

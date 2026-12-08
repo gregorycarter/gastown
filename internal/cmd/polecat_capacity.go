@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -609,12 +610,19 @@ func buildPolecatCapacitySnapshot(townRoot string, classifyMRs bool) (polecatCap
 			}
 		}
 		var lookup activeMRLookup
+		// hq-rosbhc: one deadline covers this rig's MR lookup and assessment.
+		// A cancelled lookup leaves every MR unread (counted as before); a
+		// cut-short assessment releases nothing.
+		mrCtx, mrCancel := context.WithTimeout(context.Background(), listActiveMRAssessDeadline)
 		// Only look MRs up where the rig's WIP cap is on; elsewhere every MR
 		// counts as before (the status line shows the cap as off). The lookup
 		// runs before the slots are classified so a confirmed-missing active_mr
 		// frees its polecat's slot (hq-plvxni).
 		if classifyMRs && len(lookupIDs) > 0 && schedulerCfg != nil && schedulerCfg.GetMaxPendingMRs(rigName) > 0 {
-			lookup = lookupActiveMRs(rigBeads, lookupIDs, mrOnRigDB(townRoot, rigPath))
+			lookup = lookupActiveMRs(rigBeads.WithContext(mrCtx), lookupIDs, mrOnRigDB(townRoot, rigPath))
+			if mrCtx.Err() != nil {
+				lookup = activeMRLookup{}
+			}
 		}
 		// hq-0fjoiu: a terminal or confirmed-missing active_mr releases the
 		// slot only when AssessActiveMR (the rule reuse, recovery and list
@@ -625,10 +633,13 @@ func buildPolecatCapacitySnapshot(townRoot string, classifyMRs bool) (polecatCap
 		verdicts := map[string]listActiveMRVerdict{}
 		if len(lookup.Found)+len(lookup.Missing) > 0 {
 			// No git here: the reuse gate re-checks git live before any reuse.
-			assessor := newListActiveMRAssessor(rigBeads, townRoot, rigPath, rigName, false)
-			assessor.lookup = func([]string) activeMRLookup { return lookup }
-			verdicts = assessListActiveMRs(assessor, rigPath, rigName, polecatNames, fieldsByName)
+			verdicts, _ = assessListActiveMRsBounded(mrCtx, func(ctx context.Context) listActiveMRAssessor {
+				assessor := newListActiveMRAssessor(rigBeads.WithContext(ctx), townRoot, rigPath, rigName, false)
+				assessor.lookup = func([]string) activeMRLookup { return lookup }
+				return assessor
+			}, rigPath, rigName, polecatNames, fieldsByName)
 		}
+		mrCancel()
 		for _, name := range polecatNames {
 			v := verdicts[name]
 			applyAgentFieldsToCapacitySnapshotWithVerdict(&snapshot, rigName, name, fieldsByName[name], activeWork[name], sessions, v.Released, v.Blocker)

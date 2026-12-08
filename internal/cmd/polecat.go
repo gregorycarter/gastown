@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -405,6 +406,9 @@ type PolecatListItem struct {
 	SessionRunning       bool          `json:"session_running"`
 	Zombie               bool          `json:"zombie,omitempty"`
 	SessionName          string        `json:"session_name,omitempty"`
+	// MRAssessmentDegraded: the active_mr assessment passed its per-pass
+	// deadline, so this polecat shows the plain status (hq-rosbhc).
+	MRAssessmentDegraded bool `json:"mr_assessment_degraded,omitempty"`
 }
 
 // effectivePolecatState returns the observable state used by polecat list output.
@@ -519,7 +523,14 @@ func runPolecatList(cmd *cobra.Command, args []string) error {
 			fieldsByName[name] = parsePolecatAgentFields(agents[polecatBeadIDForRig(r, r.Name, name)])
 		}
 		listTown, _ := workspace.FindFromCwd()
-		mrVerdicts := assessListActiveMRs(newListActiveMRAssessor(bd, listTown, r.Path, r.Name, true), r.Path, r.Name, polecatNames, fieldsByName)
+		// hq-rosbhc: bounded per pass; past the deadline every polecat keeps
+		// the plain status without MR detail instead of the list hanging.
+		mrVerdicts, mrDegraded := assessListActiveMRsBounded(context.Background(), func(ctx context.Context) listActiveMRAssessor {
+			return newListActiveMRAssessor(bd.WithContext(ctx), listTown, r.Path, r.Name, true)
+		}, r.Path, r.Name, polecatNames, fieldsByName)
+		if mrDegraded {
+			fmt.Fprintf(os.Stderr, "warning: %s: active_mr assessment passed %s; showing plain status without MR detail\n", r.Name, listActiveMRAssessDeadline)
+		}
 
 		// Track known polecat names from filesystem for zombie detection
 		knownNames := make(map[string]bool)
@@ -559,6 +570,7 @@ func runPolecatList(cmd *cobra.Command, args []string) error {
 				SessionRunning:       item.SessionRunning,
 				SessionName:          item.SessionName,
 				NotGitWorktree:       polecatCloneLacksGit(r.Path, r.Name, name),
+				MRAssessmentDegraded: mrDegraded && strings.TrimSpace(item.ActiveMR) != "",
 			})
 			knownNames[name] = true
 		}
