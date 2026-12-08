@@ -182,6 +182,7 @@ var mqPostMergePreLandingBase string
 var mqPostMergeLanded string
 var mqPostMergeMechanicalLanding string
 var mqPostMergeMechanicalRecord string
+var mqPostMergeSubmittedHead string
 
 var mqPostMergeCmd = &cobra.Command{
 	Use:   "post-merge <rig> <mr-id>",
@@ -400,6 +401,7 @@ func init() {
 	mqPostMergeCmd.Flags().StringVar(&mqPostMergeMechanicalLanding, "mechanical-landing", "", "Prove this landed commit as the submission plus the declared mechanical rewrite in --mechanical-record (kasb-1dxro)")
 	mqPostMergeCmd.Flags().StringVar(&mqPostMergeMechanicalRecord, "mechanical-record", "", "JSON {paths, renames} written by the lander's mechanical resolver; required with --mechanical-landing")
 	mqPostMergeCmd.Flags().StringVar(&mqPostMergePreLandingBase, "pre-landing-base", "", "Prove the final submitted series against this exact pre-landing target SHA (strict content proof; no guard bypass)")
+	mqPostMergeCmd.Flags().StringVar(&mqPostMergeSubmittedHead, "submitted-head", "", "With --pre-landing-base: the full source head the lander actually landed; used ONLY when the MR records no commit_sha (operator/no-head MRs, hq-nd0bpp). The strict proof then runs on it unchanged")
 	mqPostMergeCmd.Flags().StringVar(&mqPostMergeLanded, "landed", "", "With --pre-landing-base: the exact commit that landed this MR (batch member); prove its tree is the submitted delta on the pre-landing SHA (kasb-6fa8o)")
 
 	// Add subcommands
@@ -648,6 +650,9 @@ func runVerifiedMQPostMergeWithBase(mgr mqPostMergeManager, rigPath string, rigG
 	if err != nil {
 		return nil, mqPostMergeBranchCleanup{}, err
 	}
+	if err := adoptLanderSubmittedHead(mr, mqPostMergeSubmittedHead, preLandingBase); err != nil {
+		return nil, mqPostMergeBranchCleanup{}, err
+	}
 	if err := verifyMQPostMergeProofWithBase(rigGit, mr, preLandingBase); err != nil {
 		return nil, mqPostMergeBranchCleanup{}, err
 	}
@@ -659,6 +664,27 @@ func runVerifiedMQPostMergeWithBase(mgr mqPostMergeManager, rigPath string, rigG
 
 	branchCleanup, err := cleanupMQPostMergeBranch(rigPath, rigGit, result.MR, skipBranchDelete)
 	return result, branchCleanup, err
+}
+
+// adoptLanderSubmittedHead fills a missing submitted commit_sha with the head the lander actually
+// landed (hq-nd0bpp). Operator and no-head MRs record no commit_sha, so post-merge refused them and
+// their landed source beads stayed in_progress. It changes nothing when the MR records a head, it
+// needs --pre-landing-base so the strict series proof always runs, and it never infers a head from
+// logs or commit messages: the proof that follows is exactly the one a recorded head would get.
+func adoptLanderSubmittedHead(mr *refinery.MergeRequest, head, preLandingBase string) error {
+	head = strings.TrimSpace(head)
+	if mr == nil || head == "" || strings.TrimSpace(mr.CommitSHA) != "" {
+		return nil
+	}
+	if strings.TrimSpace(preLandingBase) == "" {
+		return fmt.Errorf("merge proof failed for MR %s: --submitted-head needs --pre-landing-base", mr.ID)
+	}
+	if len(head) != 40 || strings.Trim(head, "0123456789abcdef") != "" {
+		return fmt.Errorf("merge proof failed for MR %s: --submitted-head must be a full lowercase 40-hex commit SHA, got %q", mr.ID, head)
+	}
+	fmt.Fprintf(os.Stderr, "post-merge: MR %s records no submitted commit_sha; proving the lander's landed head %s (hq-nd0bpp)\n", mr.ID, head)
+	mr.CommitSHA = head
+	return nil
 }
 
 func verifyMQPostMergeProof(rigGit mqPostMergeGit, mr *refinery.MergeRequest) error {

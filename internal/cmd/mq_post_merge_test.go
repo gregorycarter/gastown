@@ -410,3 +410,89 @@ func TestRunVerifiedMQPostMergeTargetReceiptFailurePreservesRecords(t *testing.T
 		t.Fatal("receipt failure mutated closure or branch")
 	}
 }
+
+// hq-nd0bpp: an operator/no-head MR records no commit_sha. The lander passes the head it landed with
+// --submitted-head; post-merge adopts it only for an empty commit_sha, only with --pre-landing-base,
+// and then runs the same strict landed-series proof a recorded head gets.
+func TestRunVerifiedMQPostMergeAdoptsLanderSubmittedHead(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	base := strings.Repeat("b", 40)
+	member := strings.Repeat("c", 40)
+	oldHead, oldLanded := mqPostMergeSubmittedHead, mqPostMergeLanded
+	t.Cleanup(func() { mqPostMergeSubmittedHead, mqPostMergeLanded = oldHead, oldLanded })
+
+	t.Run("no-head MR is proved on the landed head", func(t *testing.T) {
+		mr := testMQPostMergeMR()
+		mr.CommitSHA = ""
+		mqPostMergeSubmittedHead, mqPostMergeLanded = head, member
+		mgr := &fakeMQPostMergeManager{mr: mr}
+		proof := &fakeMQPostMergeGit{targetTip: member}
+		if _, _, err := runVerifiedMQPostMergeWithBase(mgr, t.TempDir(), proof, mr.ID, true, base); err != nil {
+			t.Fatal(err)
+		}
+		if mr.CommitSHA != head || !mgr.postMergeCalled || len(proof.seriesLanded) != 1 || proof.seriesLanded[0] != member ||
+			len(proof.seriesBases) != 1 || proof.seriesBases[0] != base || len(proof.ensuredCommits) != 1 || proof.ensuredCommits[0] != head {
+			t.Fatalf("want the strict landed proof on the lander's head: mr=%+v proof=%+v", mr, proof)
+		}
+	})
+
+	t.Run("failed strict proof still refuses and preserves records", func(t *testing.T) {
+		mr := testMQPostMergeMR()
+		mr.CommitSHA = ""
+		mqPostMergeSubmittedHead, mqPostMergeLanded = head, member
+		mgr := &fakeMQPostMergeManager{mr: mr}
+		proof := &fakeMQPostMergeGit{targetTip: member, verifyErr: errors.New("submitted delta does not give the landed tree")}
+		if _, _, err := runVerifiedMQPostMergeWithBase(mgr, t.TempDir(), proof, mr.ID, true, base); err == nil || mgr.postMergeCalled {
+			t.Fatalf("an unproved no-head MR must not close: err=%v called=%v", err, mgr.postMergeCalled)
+		}
+	})
+
+	t.Run("recorded head wins; the flag is ignored", func(t *testing.T) {
+		mr := testMQPostMergeMR()
+		recorded := mr.CommitSHA
+		mqPostMergeSubmittedHead, mqPostMergeLanded = head, member
+		mgr := &fakeMQPostMergeManager{mr: mr}
+		proof := &fakeMQPostMergeGit{targetTip: member}
+		if _, _, err := runVerifiedMQPostMergeWithBase(mgr, t.TempDir(), proof, mr.ID, true, base); err != nil {
+			t.Fatal(err)
+		}
+		if mr.CommitSHA != recorded || proof.ensuredCommits[0] != recorded {
+			t.Fatalf("recorded head %s replaced: mr=%s ensured=%v", recorded, mr.CommitSHA, proof.ensuredCommits)
+		}
+	})
+
+	t.Run("needs --pre-landing-base", func(t *testing.T) {
+		mr := testMQPostMergeMR()
+		mr.CommitSHA = ""
+		mqPostMergeSubmittedHead, mqPostMergeLanded = head, ""
+		mgr := &fakeMQPostMergeManager{mr: mr}
+		_, _, err := runVerifiedMQPostMergeWithBase(mgr, t.TempDir(), &fakeMQPostMergeGit{}, mr.ID, true, "")
+		if err == nil || !strings.Contains(err.Error(), "--submitted-head needs --pre-landing-base") || mgr.postMergeCalled {
+			t.Fatalf("err=%v called=%v", err, mgr.postMergeCalled)
+		}
+	})
+
+	t.Run("rejects a short or malformed sha", func(t *testing.T) {
+		for _, bad := range []string{"abc1234", strings.Repeat("A", 40), strings.Repeat("g", 40)} {
+			mr := testMQPostMergeMR()
+			mr.CommitSHA = ""
+			mqPostMergeSubmittedHead, mqPostMergeLanded = bad, member
+			mgr := &fakeMQPostMergeManager{mr: mr}
+			_, _, err := runVerifiedMQPostMergeWithBase(mgr, t.TempDir(), &fakeMQPostMergeGit{}, mr.ID, true, base)
+			if err == nil || !strings.Contains(err.Error(), "full lowercase 40-hex") || mgr.postMergeCalled {
+				t.Fatalf("%q: err=%v called=%v", bad, err, mgr.postMergeCalled)
+			}
+		}
+	})
+
+	t.Run("no flag: still refuses as before", func(t *testing.T) {
+		mr := testMQPostMergeMR()
+		mr.CommitSHA = ""
+		mqPostMergeSubmittedHead, mqPostMergeLanded = "", member
+		mgr := &fakeMQPostMergeManager{mr: mr}
+		_, _, err := runVerifiedMQPostMergeWithBase(mgr, t.TempDir(), &fakeMQPostMergeGit{}, mr.ID, true, base)
+		if err == nil || !strings.Contains(err.Error(), "missing submitted commit_sha") || mgr.postMergeCalled {
+			t.Fatalf("err=%v called=%v", err, mgr.postMergeCalled)
+		}
+	})
+}
