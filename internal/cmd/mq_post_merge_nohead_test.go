@@ -117,6 +117,28 @@ func TestRunVerifiedMQPostMergeAdoptsLanderSubmittedHead(t *testing.T) {
 		}
 	})
 
+	t.Run("refused without a pinned landing (no --landed, no --mechanical-landing)", func(t *testing.T) {
+		// v3 review: the unpinned series proof accepts a delta that re-merges onto
+		// the tip as a no-op, so an already-landed head on a reused branch would pass.
+		setNoHeadPostMergeFlags(t, head, "")
+		mr := testMQPostMergeMR()
+		mr.CommitSHA = ""
+		mgr := &fakeMQPostMergeManager{mr: mr}
+		proof := &fakeMQPostMergeGit{targetTip: member}
+		_, _, err := runVerifiedMQPostMergeWithBase(mgr, t.TempDir(), proof, mr.ID, true, base)
+		if err == nil || !strings.Contains(err.Error(), "an adopted head needs a pinned landing (--landed or --mechanical-landing)") ||
+			mgr.postMergeCalled || mr.AdoptedHead != "" || mr.MergeCommit != "" || len(proof.ensuredCommits) != 0 || len(proof.verifiedCommits) != 0 {
+			t.Fatalf("err=%v called=%v mr=%+v proof=%+v", err, mgr.postMergeCalled, mr, proof)
+		}
+		// A recorded-head MR without --landed is unchanged: the flag is ignored and the proof runs.
+		rec := testMQPostMergeMR()
+		mgr = &fakeMQPostMergeManager{mr: rec}
+		proof = &fakeMQPostMergeGit{targetTip: member}
+		if _, _, err := runVerifiedMQPostMergeWithBase(mgr, t.TempDir(), proof, rec.ID, true, base); err != nil || !mgr.postMergeCalled {
+			t.Fatalf("recorded head without --landed: err=%v called=%v", err, mgr.postMergeCalled)
+		}
+	})
+
 	t.Run("proof refuses an adopted head on an MR that records a head", func(t *testing.T) {
 		setNoHeadPostMergeFlags(t, "", member)
 		mr := testMQPostMergeMR()
@@ -406,6 +428,22 @@ func TestMQPostMergeEndToEndNoHeadMR(t *testing.T) {
 		}
 		if strings.Contains(store.read(e2eMR, "description"), "merge_commit:") {
 			t.Fatal("refused close wrote merge metadata")
+		}
+	})
+
+	t.Run("adopted head without a pinned landing is refused and changes nothing", func(t *testing.T) {
+		// The v3 review scenario: a reused operator branch still holds an already
+		// landed head, and the member is proved without --landed.
+		store := installStatefulBDStub(t)
+		putE2EBeads(store, "")
+		setNoHeadPostMergeFlags(t, head, "")
+		mgr, rigPath := newStubRefineryManager(t)
+		proof := &fakeMQPostMergeGit{targetTip: member}
+		_, _, err := runVerifiedMQPostMergeWithBase(mgr, rigPath, proof, e2eMR, true, base)
+		if err == nil || !strings.Contains(err.Error(), "needs a pinned landing") ||
+			store.read(e2eMR, "status") != "in_progress" || store.read(e2eSource, "status") != "in_progress" ||
+			strings.Contains(store.read(e2eMR, "description"), "merge_commit:") || len(proof.ensuredCommits) != 0 {
+			t.Fatalf("err=%v MR=%q source=%q proof=%+v", err, store.read(e2eMR, "status"), store.read(e2eSource, "status"), proof)
 		}
 	})
 

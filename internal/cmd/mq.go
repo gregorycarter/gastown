@@ -404,7 +404,7 @@ func init() {
 	mqPostMergeCmd.Flags().StringVar(&mqPostMergeMechanicalLanding, "mechanical-landing", "", "Prove this landed commit as the submission plus the declared mechanical rewrite in --mechanical-record (kasb-1dxro)")
 	mqPostMergeCmd.Flags().StringVar(&mqPostMergeMechanicalRecord, "mechanical-record", "", "JSON {paths, renames} written by the lander's mechanical resolver; required with --mechanical-landing")
 	mqPostMergeCmd.Flags().StringVar(&mqPostMergePreLandingBase, "pre-landing-base", "", "Prove the final submitted series against this exact pre-landing target SHA (strict content proof; no guard bypass)")
-	mqPostMergeCmd.Flags().StringVar(&mqPostMergeSubmittedHead, "submitted-head", "", "With --pre-landing-base: the full source head the lander actually landed; used ONLY when the MR records no commit_sha (operator/no-head MRs, hq-nd0bpp). The strict proof then runs on it unchanged")
+	mqPostMergeCmd.Flags().StringVar(&mqPostMergeSubmittedHead, "submitted-head", "", "With --pre-landing-base and --landed or --mechanical-landing: the full source head the lander actually landed; used ONLY when the MR records no commit_sha (operator/no-head MRs, hq-nd0bpp). The strict proof then runs on it unchanged")
 	mqPostMergeCmd.Flags().StringVar(&mqPostMergeLanded, "landed", "", "With --pre-landing-base: the exact commit that landed this MR (batch member); prove its tree is the submitted delta on the pre-landing SHA (kasb-6fa8o)")
 
 	// Add subcommands
@@ -710,8 +710,9 @@ func verifyMQPostMergeProof(rigGit mqPostMergeGit, mr *refinery.MergeRequest) er
 
 // verifyMQPostMergeProofWithBase proves the MR's submitted head landed. The
 // submitted head is mr.CommitSHA; adoptedHead (from adoptLanderSubmittedHead)
-// stands in for it ONLY when the MR records none, and every use of the
-// submitted head below (fetch, receipts, mechanical proof, errors) uses it.
+// stands in for it ONLY when the MR records none and the landing is pinned
+// (--landed or --mechanical-landing), and every use of the submitted head
+// below (fetch, receipts, mechanical proof, errors) uses it.
 func verifyMQPostMergeProofWithBase(rigGit mqPostMergeGit, mr *refinery.MergeRequest, preLandingBase, adoptedHead string) error {
 	if mr == nil {
 		return fmt.Errorf("merge proof failed: merge request is missing")
@@ -733,6 +734,12 @@ func verifyMQPostMergeProofWithBase(rigGit mqPostMergeGit, mr *refinery.MergeReq
 			return fmt.Errorf("merge proof failed for MR %s: --submitted-head needs --pre-landing-base", mr.ID)
 		case !isFullLowerHexSHA(adopted):
 			return fmt.Errorf("merge proof failed for MR %s: --submitted-head must be a full lowercase 40-hex commit SHA, got %q", mr.ID, adopted)
+		case strings.TrimSpace(mqPostMergeLanded) == "" && strings.TrimSpace(mqPostMergeMechanicalLanding) == "":
+			// Without a pinned landed commit the series proof also accepts a
+			// delta that re-merges onto the tip as a no-op, so a reused branch
+			// still holding an already-landed head would "prove" an empty
+			// member and close a new MR and source (v3 review).
+			return fmt.Errorf("merge proof failed for MR %s: an adopted head needs a pinned landing (--landed or --mechanical-landing)", mr.ID)
 		}
 		commit = adopted
 	}
