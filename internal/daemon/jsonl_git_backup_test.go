@@ -713,3 +713,21 @@ func TestPreviousCommitLineCountOversizedRecord(t *testing.T) {
 		t.Fatalf("previousCommitLineCount = %d, %v; want 7, nil (stopped at the oversized record?)", n, err)
 	}
 }
+
+// recountAfterFilter replaces the all-tables export total with the issues.jsonl
+// line count that the spike baseline uses.
+func TestRecountAfterFilterUsesIssuesLineCount(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "db"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeNLines(t, filepath.Join(dir, "db", "issues.jsonl"), 7)
+	counts := map[string]int{"db": 113516}
+	recountAfterFilter(dir, []string{"db", "missing"}, counts)
+	if counts["db"] != 7 {
+		t.Fatalf("counts[db] = %d; want 7 (issues.jsonl lines, not the all-tables total)", counts["db"])
+	}
+	if _, ok := counts["missing"]; ok {
+		t.Fatalf("recountAfterFilter added a database that failed export")
+	}
+}

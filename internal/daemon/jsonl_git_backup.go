@@ -162,9 +162,12 @@ func (d *Daemon) syncJsonlGitBackup() {
 	removed := d.applyPollutionFilter(gitRepo, databases)
 	if removed > 0 {
 		d.logger.Printf("jsonl_git_backup: filtered %d total test-pollution record(s)", removed)
-		// Recount after filtering so spike detection uses accurate numbers.
-		recountAfterFilter(gitRepo, databases, counts)
 	}
+	// Always recount: the export counts are totals across every exported table,
+	// while the spike baseline is the issues.jsonl line count. Recounting only
+	// when the filter removed something would compare ~113k against ~5k on the
+	// first clean run and halt it as a false spike.
+	recountAfterFilter(gitRepo, databases, counts)
 
 	// Post-scrub verification: re-scan output for any remaining pollution.
 	if remaining := d.verifyNoPollution(gitRepo, databases); remaining > 0 {
