@@ -176,6 +176,10 @@ type Marker struct {
 	// in its process tree before the runner stops it as hung (hq-n546dg).
 	// 0 is DefaultHangWindow; negative turns hang detection off.
 	HangWindowSecs int `json:"hang_window_seconds,omitempty"`
+	// RebaseRecord is gt done's rebase of this head onto its target before the
+	// push (hq-57ol36): rebased, rebased_from, rebased_onto, rebase_behind,
+	// rebase_skipped_reason. Absent on older markers.
+	RebaseRecord
 }
 
 var (
@@ -442,6 +446,8 @@ type MRFields struct {
 	RunPath    string // preflight_run
 	ReceiptTag string // preflight_receipt
 	Target     string // target (default main)
+	// Rebase is gt done's rebase record (hq-57ol36); zero on older MRs.
+	Rebase RebaseRecord
 }
 
 // ParseMRFields extracts the async preflight fields from an MR description.
@@ -453,7 +459,11 @@ func ParseMRFields(description string) MRFields {
 			continue
 		}
 		value = strings.TrimSpace(value)
-		switch strings.ReplaceAll(strings.ToLower(strings.TrimSpace(key)), "-", "_") {
+		k := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(key)), "-", "_")
+		if f.Rebase.parseRebaseField(k, value) {
+			continue
+		}
+		switch k {
 		case "source_issue":
 			f.Source = value
 		case "commit_sha":

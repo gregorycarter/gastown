@@ -40,7 +40,7 @@ func TestStartAsyncPreflightForDone(t *testing.T) {
 
 	t.Run("disabled by default", func(t *testing.T) {
 		calls := stubLaunch(t, nil)
-		_, err := startAsyncPreflightForDone(&config.RigSettings{}, t.TempDir(), "kasb_core", "kasb-x.1", "polecat/nux/kasb-x.1", "/w", "", fakeRev(head), pushed, clean, args, now)
+		_, err := startAsyncPreflightForDone(&config.RigSettings{}, t.TempDir(), "kasb_core", "kasb-x.1", "polecat/nux/kasb-x.1", "/w", "", fakeRev(head), pushed, clean, args, now, asyncpreflight.RebaseRecord{})
 		if err == nil || !strings.Contains(err.Error(), "disabled") || len(*calls) != 0 {
 			t.Fatalf("err=%v calls=%v", err, *calls)
 		}
@@ -63,7 +63,7 @@ func TestStartAsyncPreflightForDone(t *testing.T) {
 				dirty = func() (string, error) { return " M x.py", nil }
 			}
 			rig := t.TempDir()
-			_, err := startAsyncPreflightForDone(asyncSettings(true), rig, "kasb_core", "kasb-x.1", "b", "/w", autoSaved, fakeRev(head), remote, dirty, args, now)
+			_, err := startAsyncPreflightForDone(asyncSettings(true), rig, "kasb_core", "kasb-x.1", "b", "/w", autoSaved, fakeRev(head), remote, dirty, args, now, asyncpreflight.RebaseRecord{})
 			if err == nil || len(*calls) != 0 {
 				t.Fatalf("err=%v calls=%v", err, *calls)
 			}
@@ -75,7 +75,7 @@ func TestStartAsyncPreflightForDone(t *testing.T) {
 	t.Run("starts once and reuses on retry", func(t *testing.T) {
 		calls := stubLaunch(t, nil)
 		rig := t.TempDir()
-		sub, err := startAsyncPreflightForDone(asyncSettings(true), rig, "kasb_core", "kasb-x.1", "b", "/w", "", fakeRev(head), pushed, clean, args, now)
+		sub, err := startAsyncPreflightForDone(asyncSettings(true), rig, "kasb_core", "kasb-x.1", "b", "/w", "", fakeRev(head), pushed, clean, args, now, asyncpreflight.RebaseRecord{})
 		if err != nil || sub.Reused || len(*calls) != 1 || (*calls)[0] != sub.MarkerPath {
 			t.Fatalf("sub=%+v err=%v calls=%v", sub, err, *calls)
 		}
@@ -83,7 +83,7 @@ func TestStartAsyncPreflightForDone(t *testing.T) {
 		if err != nil || m.Status != asyncpreflight.StatusStarting || m.Worktree != "/w" || m.Command[0] != "uv" {
 			t.Fatalf("marker=%+v err=%v", m, err)
 		}
-		again, err := startAsyncPreflightForDone(asyncSettings(true), rig, "kasb_core", "kasb-x.1", "b", "/w", "", fakeRev(head), pushed, clean, args, now)
+		again, err := startAsyncPreflightForDone(asyncSettings(true), rig, "kasb_core", "kasb-x.1", "b", "/w", "", fakeRev(head), pushed, clean, args, now, asyncpreflight.RebaseRecord{})
 		if err != nil || !again.Reused || len(*calls) != 1 {
 			t.Fatalf("retry=%+v err=%v calls=%v", again, err, *calls)
 		}
@@ -91,7 +91,7 @@ func TestStartAsyncPreflightForDone(t *testing.T) {
 	t.Run("launch failure leaves no marker", func(t *testing.T) {
 		stubLaunch(t, errors.New("fork failed"))
 		rig := t.TempDir()
-		_, err := startAsyncPreflightForDone(asyncSettings(true), rig, "kasb_core", "kasb-x.1", "b", "/w", "", fakeRev(head), pushed, clean, args, now)
+		_, err := startAsyncPreflightForDone(asyncSettings(true), rig, "kasb_core", "kasb-x.1", "b", "/w", "", fakeRev(head), pushed, clean, args, now, asyncpreflight.RebaseRecord{})
 		if err == nil || !strings.Contains(err.Error(), "fork failed") {
 			t.Fatalf("err=%v", err)
 		}
@@ -103,7 +103,7 @@ func TestStartAsyncPreflightForDone(t *testing.T) {
 		stubLaunch(t, nil)
 		s := asyncSettings(true)
 		s.Delivery.AsyncPreflightCommand = []string{"python3", "tools/remote_preflight.py", "--"}
-		sub, err := startAsyncPreflightForDone(s, t.TempDir(), "kasb_core", "kasb-x.1", "b", "/w", "", fakeRev(head), pushed, clean, args, now)
+		sub, err := startAsyncPreflightForDone(s, t.TempDir(), "kasb_core", "kasb-x.1", "b", "/w", "", fakeRev(head), pushed, clean, args, now, asyncpreflight.RebaseRecord{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -310,7 +310,7 @@ func TestAsyncPreflightTimeoutFromSettings(t *testing.T) {
 	head := strings.Repeat("a", 40)
 	sub, err := startAsyncPreflightForDone(s, t.TempDir(), "kasb_core", "kasb-x.1", "b", "/w", "", fakeRev(head),
 		func() (string, error) { return head, nil }, func() (string, error) { return "", nil },
-		[]string{"--requirement", "R"}, time.Now())
+		[]string{"--requirement", "R"}, time.Now(), asyncpreflight.RebaseRecord{})
 	if err != nil {
 		t.Fatal(err)
 	}

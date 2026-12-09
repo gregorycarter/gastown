@@ -1265,6 +1265,11 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 		if fetchErr := g.Fetch(fetchRemote); fetchErr != nil {
 			style.PrintWarning("could not fetch %s before contamination check: %v (proceeding with local refs)", fetchRemote, fetchErr)
 		}
+		// hq-57ol36: what the rebase step did, recorded on the async preflight
+		// marker and the MR; rebaseLeasePush means a head that was already
+		// pushed was rebased, so the push below uses --force-with-lease.
+		var rebaseRecord asyncpreflight.RebaseRecord
+		rebaseLeasePush := false
 		contam, err := g.CheckBranchContamination(contaminationBase)
 		if err == nil && contam.Behind > 0 {
 			const warnThreshold = 50
@@ -1281,35 +1286,60 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 			// gh#3400: Auto-rebase the polecat branch onto the latest target before
 			// push, so the resulting MR/PR has a current base.
 			alreadyPushed := checkpoints[CheckpointPushed] == branch
+			headSHA, _ := g.Rev("HEAD")
 			// hq-i2hc3: a head with a passing preflight receipt keeps that
 			// receipt. The Refinery rebases at landing; a conflict there goes
 			// back to this polecat as needs-rebase on the same MR.
 			receiptSkip := false
-			if headSHA, headErr := g.Rev("HEAD"); headErr == nil {
+			if headSHA != "" {
 				if receipt := passingPreflightReceiptForHead(g.WorkDir(), headSHA, issueID); receipt != "" {
 					receiptSkip = true
 					fmt.Printf("%s Preflight receipt %s covers HEAD %s; leaving the rebase onto %s to the Refinery\n",
 						style.Bold.Render("✓"), filepath.Base(receipt), shortDoneSHA(headSHA), contaminationBase)
 				}
 			}
-			// kasb-wko88: --async-preflight proves the exact pushed head, so a
-			// local rebase would discard an approved head (e.g. staging-approved
-			// KYC work) for no gain; the Refinery rebases at landing.
-			skipLocal, skipWhy := doneRebaseSkip(donePreVerified, receiptSkip, doneAsyncPreflight)
-			rebased, skipReason, rebaseErr := autoRebaseOnTarget(g, contaminationBase, contam.Behind, skipLocal, alreadyPushed)
-			if skipWhy != "" && skipReason != "" {
-				skipReason = skipWhy
+			// hq-57ol36: --async-preflight no longer skips the rebase (it used
+			// to, kasb-wko88): the preflight starts after this rebase and the
+			// push, so it proves the rebased head. A head the source bead is
+			// staging-approved for still keeps it, which was kasb-wko88's real
+			// concern. A resubmission rebases only with a safe lease push.
+			plan := planDoneRebase(doneRebaseInput{
+				PreVerified:       donePreVerified,
+				ReceiptCoversHead: receiptSkip,
+				StagingApproved:   stagingApprovalCoversHead(sourceIssueForNoMerge, headSHA),
+				AsyncPreflight:    doneAsyncPreflight,
+				AlreadyPushed:     alreadyPushed,
+				OwnBranch:         git.IsOwnPolecatBranch(branch, polecatName, defaultBranch),
+				LeaseHead:         g.LastPushed(branch),
+				MRCheckpoint:      checkpoints[CheckpointMRCreated] != "",
+			})
+			if !plan.Skip && doneAsyncPreflight {
+				// A detached preflight still running in this worktree would
+				// test files the rebase rewrites; retire it first (existing
+				// asyncpreflight stop path, never a direct signal).
+				if why := retireWorktreeAsyncPreflights(filepath.Join(townRoot, rigName), cwd); why != "" {
+					plan = doneRebasePlan{Skip: true, Reason: why}
+				}
+			}
+			ontoSHA, _ := g.Rev(contaminationBase)
+			rebased, skipReason, rebaseErr := autoRebaseOnTarget(g, contaminationBase, contam.Behind, plan.Skip, false)
+			if plan.Skip {
+				skipReason = plan.Reason
 			}
 			if rebaseErr != nil {
 				return rebaseErr
 			}
+			rebaseRecord = asyncpreflight.RebaseRecord{Rebased: rebased, Behind: contam.Behind, SkippedReason: skipReason}
 			if rebased {
+				rebaseRecord.From, rebaseRecord.Onto = headSHA, ontoSHA
+				rebaseLeasePush = plan.LeasePush
 				fmt.Printf("%s Branch rebased onto %s\n", style.Bold.Render("✓"), contaminationBase)
 				// Recompute commits ahead since rebase rewrote history.
 				aheadCount, _ = g.CommitsAhead(baseRef, "HEAD")
 			} else if skipReason != "" {
 				style.PrintWarning("branch is %d commits behind %s but %s; skipping auto-rebase", contam.Behind, contaminationBase, skipReason)
 			}
+			fmt.Printf("  %s\n", rebaseRecord.Summary())
 		}
 
 		// Strip Gas Town overlay from CLAUDE.md / CLAUDE.local.md (gt-p35).
@@ -1521,14 +1551,20 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 		// Resume: skip push if already completed in a previous run (gt-aufru).
 		// Validate checkpoint branch matches current branch (ge-sbo: stale checkpoint
 		// on polecat reassignment causes new work to skip push for old branch).
+		// hq-57ol36: a head rebased after its earlier push is pushed again
+		// (with a lease, below) instead of resuming from the checkpoint.
 		if checkpoints[CheckpointPushed] != "" {
-			if checkpoints[CheckpointPushed] == branch {
+			if checkpoints[CheckpointPushed] == branch && !rebaseLeasePush {
 				fmt.Printf("%s Branch already pushed (resumed from checkpoint)\n", style.Bold.Render("✓"))
 				goto afterPush
 			}
-			// Stale checkpoint from a previous assignment — discard and push normally.
-			fmt.Printf("→ Discarding stale push checkpoint (was for branch %s, now on %s)\n",
-				checkpoints[CheckpointPushed], branch)
+			if checkpoints[CheckpointPushed] == branch {
+				fmt.Printf("→ Branch rebased after its earlier push; pushing it again with --force-with-lease\n")
+			} else {
+				// Stale checkpoint from a previous assignment — discard and push normally.
+				fmt.Printf("→ Discarding stale push checkpoint (was for branch %s, now on %s)\n",
+					checkpoints[CheckpointPushed], branch)
+			}
 		}
 
 		// CRITICAL: Push branch BEFORE creating MR bead (hq-6dk53, hq-a4ksk)
@@ -1549,34 +1585,46 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 		fmt.Printf("Pushing branch to remote...\n")
 		refspec = branch + ":" + branch
 		pushedCommitSHA, _ = g.Rev("HEAD")
-		pushErr = g.Push("origin", refspec, false)
-		if pushErr != nil {
-			// Primary push failed — try fallback from the bare repo (GH #1348).
-			// When polecat sessions are reused or worktrees are stale, the worktree's
-			// git context may be broken. But the branch always exists in the bare repo
-			// (.repo.git) because worktree commits share the same object database.
-			style.PrintWarning("primary push failed: %v — trying bare repo fallback...", pushErr)
-			rigPath := filepath.Join(townRoot, rigName)
-			bareRepoPath := filepath.Join(rigPath, ".repo.git")
-			if _, statErr := os.Stat(bareRepoPath); statErr == nil {
-				bareGit := git.NewGitWithDir(bareRepoPath, "")
-				pushErr = bareGit.Push("origin", refspec, false)
-				if pushErr != nil {
-					style.PrintWarning("bare repo push also failed: %v", pushErr)
-				} else {
-					fmt.Printf("%s Branch pushed via bare repo fallback\n", style.Bold.Render("✓"))
+		if rebaseLeasePush {
+			// hq-57ol36: this run rebased a head it had already pushed. Push the
+			// polecat's own branch with --force-with-lease against the tip gt
+			// last pushed (planDoneRebase required one); never a plain force,
+			// never the default branch. A refused lease is "diverged".
+			pushErr = g.PushOwnBranchWithLease("origin", branch, polecatName, defaultBranch)
+			pushDiverged = git.IsDiverged(pushErr)
+			if pushErr == nil {
+				fmt.Printf("%s Rebased branch pushed with --force-with-lease\n", style.Bold.Render("✓"))
+			}
+		} else {
+			pushErr = g.Push("origin", refspec, false)
+			if pushErr != nil {
+				// Primary push failed — try fallback from the bare repo (GH #1348).
+				// When polecat sessions are reused or worktrees are stale, the worktree's
+				// git context may be broken. But the branch always exists in the bare repo
+				// (.repo.git) because worktree commits share the same object database.
+				style.PrintWarning("primary push failed: %v — trying bare repo fallback...", pushErr)
+				rigPath := filepath.Join(townRoot, rigName)
+				bareRepoPath := filepath.Join(rigPath, ".repo.git")
+				if _, statErr := os.Stat(bareRepoPath); statErr == nil {
+					bareGit := git.NewGitWithDir(bareRepoPath, "")
+					pushErr = bareGit.Push("origin", refspec, false)
+					if pushErr != nil {
+						style.PrintWarning("bare repo push also failed: %v", pushErr)
+					} else {
+						fmt.Printf("%s Branch pushed via bare repo fallback\n", style.Bold.Render("✓"))
+					}
 				}
 			}
-		}
 
-		// hq-aeljas: a polecat that rebased its OWN branch onto a new main cannot
-		// fast-forward it, so the plain push is refused. Only after a
-		// non-fast-forward refusal, and only for this polecat's polecat/<name>/...
-		// branch, retry once with --force-with-lease against the tip gt last
-		// pushed. A refused lease, or origin holding commits the local branch does
-		// not account for, is "diverged" (local work intact). Every other failure
-		// stays a plain push failure.
-		pushDiverged, pushErr = retryOwnBranchPushWithLease(g, pushErr, branch, polecatName, defaultBranch)
+			// hq-aeljas: a polecat that rebased its OWN branch onto a new main cannot
+			// fast-forward it, so the plain push is refused. Only after a
+			// non-fast-forward refusal, and only for this polecat's polecat/<name>/...
+			// branch, retry once with --force-with-lease against the tip gt last
+			// pushed. A refused lease, or origin holding commits the local branch does
+			// not account for, is "diverged" (local work intact). Every other failure
+			// stays a plain push failure.
+			pushDiverged, pushErr = retryOwnBranchPushWithLease(g, pushErr, branch, polecatName, defaultBranch)
+		}
 
 		if pushErr != nil {
 			if reason, landed := sourceLandedByRefinery(g, sourceBD, cwd, issueID, defaultBranch); landed {
@@ -1873,7 +1921,7 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 				func() (string, error) {
 					return gitOutput(worktreeRoot, "status", "--porcelain", "--untracked-files=no")
 				},
-				asyncPFArgs, time.Now())
+				asyncPFArgs, time.Now(), rebaseRecord)
 			if pfErr != nil {
 				return fmt.Errorf("%v\nThe branch is pushed and the work is safe; no MR was opened", pfErr)
 			}
@@ -2068,6 +2116,9 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 			if asyncPF != nil {
 				description += asyncpreflight.DescriptionFields(asyncPF.MarkerPath)
 			}
+			// hq-57ol36: rebased, rebased_from, rebased_onto, rebase_behind,
+			// rebase_skipped_reason (asyncpreflight.ParseMRFields reads them).
+			description += rebaseRecord.DescriptionFields()
 
 			mrIssue, err := bd.Create(beads.CreateOptions{
 				Title:       title,

@@ -65,7 +65,7 @@ func TestAsyncPreflightHangWindowFromSettings(t *testing.T) {
 		head := strings.Repeat("a", 40)
 		sub, err := startAsyncPreflightForDone(s, t.TempDir(), "kasb_core", "kasb-x.1", "b", "/w", "", fakeRev(head),
 			func() (string, error) { return head, nil }, func() (string, error) { return "", nil },
-			[]string{"--requirement", "R"}, time.Now())
+			[]string{"--requirement", "R"}, time.Now(), asyncpreflight.RebaseRecord{})
 		if err != nil {
 			t.Fatal(err)
 		}

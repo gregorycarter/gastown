@@ -24,6 +24,8 @@ type StartRequest struct {
 	// DefaultHangWindow; negative: off) (hq-n546dg).
 	HangWindow time.Duration
 	Now        time.Time
+	// Rebase is recorded on a new marker (hq-57ol36).
+	Rebase RebaseRecord
 }
 
 // gt owns these: they bind the receipt to the submitted head.
@@ -106,6 +108,7 @@ func Prepare(req StartRequest) (m *Marker, path string, reused bool, err error) 
 		CreatedAt:     req.Now.UTC().Format(time.RFC3339Nano),
 		TimeoutSecs:   int(req.Timeout / time.Second),
 		QueueCapSecs:  int(req.QueueCap / time.Second),
+		RebaseRecord:  req.Rebase,
 	}
 	switch {
 	case req.HangWindow < 0:

@@ -380,8 +380,9 @@ func remoteBranchHead(dir, branch string) (string, error) {
 
 // startAsyncPreflightForDone validates and starts the detached preflight for
 // the pushed head. It runs before any MR exists: an error leaves no MR, and
-// the polecat runs the preflight synchronously instead.
-func startAsyncPreflightForDone(settings *config.RigSettings, rigPath, rigName, issueID, branch, worktree, autoSavedHead string, g asyncPreflightGit, remoteHead func() (string, error), trackedDirty func() (string, error), preflightArgs []string, now time.Time) (*asyncPreflightSubmission, error) {
+// the polecat runs the preflight synchronously instead. rebase is gt done's
+// rebase record for the head, kept on a new marker (hq-57ol36).
+func startAsyncPreflightForDone(settings *config.RigSettings, rigPath, rigName, issueID, branch, worktree, autoSavedHead string, g asyncPreflightGit, remoteHead func() (string, error), trackedDirty func() (string, error), preflightArgs []string, now time.Time, rebase asyncpreflight.RebaseRecord) (*asyncPreflightSubmission, error) {
 	if !settings.SubmitWhilePreflightEnabled() {
 		return nil, fmt.Errorf("--async-preflight is disabled for rig %s (settings delivery.submit_while_preflight); run the preflight, then gt done", rigName)
 	}
@@ -405,7 +406,7 @@ func startAsyncPreflightForDone(settings *config.RigSettings, rigPath, rigName, 
 		RigPath: rigPath, Rig: rigName, Source: issueID, Branch: branch, Head: head,
 		Worktree: worktree, Prefix: settings.AsyncPreflightCommandOrDefault(), Args: preflightArgs,
 		Timeout: settings.AsyncPreflightTimeoutOrDefault(), QueueCap: settings.AsyncPreflightQueueCapOrDefault(),
-		HangWindow: settings.AsyncPreflightHangWindowOrDefault(), Now: now,
+		HangWindow: settings.AsyncPreflightHangWindowOrDefault(), Now: now, Rebase: rebase,
 	})
 	if err != nil {
 		return nil, err
