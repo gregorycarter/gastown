@@ -1042,10 +1042,10 @@ func (d *Daemon) heartbeat(state *State) {
 		// producing work cannot recover by refusing to start any. Dispatch
 		// anyway while fewer than pressure_min_working_polecats sessions live.
 		minWorking := d.loadOperationalConfig().GetDaemonConfig().PressureMinWorkingPolecatsV()
-		working, counted := d.countLivePolecatSessions()
-		if minWorking > 0 && counted && working < minWorking {
-			d.logger.Printf("Dispatching polecat work despite pressure (%s): %d live polecat session(s) < minimum %d",
-				p.Reason, working, minWorking)
+		working, counted, source := d.polecatFloorCount()
+		if pressureFloorAllowsDispatch(minWorking, working, counted) {
+			d.logger.Printf("Dispatching polecat work despite pressure (%s): %d %s < minimum %d",
+				p.Reason, working, source, minWorking)
 			d.dispatchQueuedWork()
 		} else {
 			d.logger.Printf("Deferring polecat dispatch: %s", p.Reason)
