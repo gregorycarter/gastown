@@ -1,7 +1,9 @@
 package daemon
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"os"
@@ -640,4 +642,74 @@ func writeNLines(t *testing.T, path string, n int) {
 
 func itoa(i int) string {
 	return strconv.Itoa(i)
+}
+
+// A record longer than bufio.Scanner's limits must not truncate a count or an
+// export (kasb_core 9 Dec: a 259 KB record at line 2578 halved the baseline).
+func TestLineCountsSurviveOversizedRecords(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < 5; i++ {
+		fmt.Fprintf(&b, "{\"id\":\"gt-%d\"}\n", i)
+	}
+	fmt.Fprintf(&b, "{\"id\":\"gt-big\",\"description\":%q}\n", strings.Repeat("x", 2*1024*1024))
+	for i := 5; i < 9; i++ {
+		fmt.Fprintf(&b, "{\"id\":\"gt-%d\"}\n", i)
+	}
+	b.WriteString("\n{\"id\":\"gt-last\"}") // a blank line and no trailing newline
+	data := []byte(b.String())
+
+	n, err := countNonEmptyLines(bytes.NewReader(data))
+	if err != nil || n != 11 {
+		t.Fatalf("countNonEmptyLines = %d, %v; want 11, nil", n, err)
+	}
+	path := filepath.Join(t.TempDir(), "issues.jsonl")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := countFileLines(path); err != nil || n != 11 {
+		t.Fatalf("countFileLines = %d, %v; want 11, nil", n, err)
+	}
+	out, removed := filterTestPollution(data)
+	if removed != 0 {
+		t.Fatalf("filterTestPollution removed %d; want 0", removed)
+	}
+	if n, _ := countNonEmptyLines(bytes.NewReader(out)); n != 11 {
+		t.Fatalf("filterTestPollution kept %d records; want all 11 (records after the oversized one were dropped)", n)
+	}
+}
+
+// The baseline read from the previous commit must count the same way as the
+// new export, including past an oversized record.
+func TestPreviousCommitLineCountOversizedRecord(t *testing.T) {
+	dir := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid",
+			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	run("init", "-q")
+	if err := os.MkdirAll(filepath.Join(dir, "db"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	for i := 0; i < 3; i++ {
+		fmt.Fprintf(&b, "{\"id\":\"a-%d\"}\n", i)
+	}
+	fmt.Fprintf(&b, "{\"id\":\"a-big\",\"d\":%q}\n", strings.Repeat("y", 300*1024))
+	for i := 3; i < 6; i++ {
+		fmt.Fprintf(&b, "{\"id\":\"a-%d\"}\n", i)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "db", "issues.jsonl"), []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", ".")
+	run("-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "seed")
+	n, err := previousCommitLineCount(dir, filepath.Join("db", "issues.jsonl"))
+	if err != nil || n != 7 {
+		t.Fatalf("previousCommitLineCount = %d, %v; want 7, nil (stopped at the oversized record?)", n, err)
+	}
 }

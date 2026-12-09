@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -577,32 +578,49 @@ func isTestPollution(record map[string]interface{}) bool {
 // filterTestPollution removes test-data records from a JSONL byte buffer.
 // Returns the filtered buffer and the number of records removed.
 func filterTestPollution(data []byte) ([]byte, int) {
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	// Increase buffer for large JSONL lines.
-	scanner.Buffer(make([]byte, 0, 256*1024), 1024*1024)
-
 	var out bytes.Buffer
 	removed := 0
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
-		}
+	// No line-length limit: a bufio.Scanner stops silently at its max token
+	// size and every record after an oversized line would vanish from the export.
+	_ = forEachNonEmptyLine(bytes.NewReader(data), func(line []byte) {
 		var record map[string]interface{}
 		if err := json.Unmarshal(line, &record); err != nil {
 			// Can't parse — keep it (don't silently drop unknown data).
 			out.Write(line)
 			out.WriteByte('\n')
-			continue
+			return
 		}
 		if isTestPollution(record) {
 			removed++
-			continue
+			return
 		}
 		out.Write(line)
 		out.WriteByte('\n')
-	}
+	})
 	return out.Bytes(), removed
+}
+
+// forEachNonEmptyLine calls fn for every non-empty line in r, with no
+// line-length limit. JSONL issue records can exceed 64 KiB (bufio.Scanner's
+// default) and even 1 MiB; a Scanner stops at the first such line, and an
+// unchecked stop silently truncates whatever is being counted or copied.
+// The slice passed to fn is only valid for the duration of the call.
+func forEachNonEmptyLine(r io.Reader, fn func(line []byte)) error {
+	br := bufio.NewReaderSize(r, 256*1024)
+	for {
+		line, err := br.ReadBytes('\n')
+		line = bytes.TrimSuffix(line, []byte("\n"))
+		line = bytes.TrimSuffix(line, []byte("\r"))
+		if len(line) > 0 {
+			fn(line)
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 // previousCommitLineCount returns the line count of a file in the previous git
@@ -623,12 +641,18 @@ func previousCommitLineCount(gitRepo, relPath string) (int, error) {
 		return 0, nil
 	}
 
-	lines := 0
-	scanner := bufio.NewScanner(&stdout)
-	for scanner.Scan() {
-		lines++
-	}
-	return lines, nil
+	// Count the same way countFileLines counts the new export (non-empty
+	// lines, no length limit). A default bufio.Scanner stopped at the first
+	// record over 64 KiB and returned about half the real count, which made a
+	// normal +14 export look like a 100% jump (kasb_core 9 Dec: 2577 vs 5147).
+	return countNonEmptyLines(&stdout)
+}
+
+// countNonEmptyLines counts non-empty lines in r with no line-length limit.
+func countNonEmptyLines(r io.Reader) (int, error) {
+	n := 0
+	err := forEachNonEmptyLine(r, func([]byte) { n++ })
+	return n, err
 }
 
 // spikeInfo holds the result of a spike check for a single database file.
@@ -829,15 +853,7 @@ func countFileLines(path string) (int, error) {
 	}
 	defer f.Close()
 
-	count := 0
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 256*1024), 1024*1024)
-	for scanner.Scan() {
-		if len(scanner.Bytes()) > 0 {
-			count++
-		}
-	}
-	return count, scanner.Err()
+	return countNonEmptyLines(f)
 }
 
 // recountAfterFilter re-reads the issues.jsonl file for each database to get
@@ -891,16 +907,10 @@ func (d *Daemon) verifyNoPollution(gitRepo string, databases []string) int {
 		if err != nil {
 			continue
 		}
-		scanner := bufio.NewScanner(bytes.NewReader(data))
-		scanner.Buffer(make([]byte, 0, 256*1024), 1024*1024)
-		for scanner.Scan() {
-			line := scanner.Bytes()
-			if len(line) == 0 {
-				continue
-			}
+		_ = forEachNonEmptyLine(bytes.NewReader(data), func(line []byte) {
 			var record map[string]interface{}
 			if err := json.Unmarshal(line, &record); err != nil {
-				continue
+				return
 			}
 			if isTestPollution(record) {
 				id, _ := record["id"].(string)
@@ -908,7 +918,7 @@ func (d *Daemon) verifyNoPollution(gitRepo string, databases []string) int {
 				d.logger.Printf("jsonl_git_backup: VERIFY FAIL: %s: suspicious record id=%q title=%q", db, id, title)
 				total++
 			}
-		}
+		})
 	}
 	return total
 }
