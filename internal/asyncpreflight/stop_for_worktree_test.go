@@ -109,3 +109,50 @@ func TestStopForWorktreeRetiresAStartingRun(t *testing.T) {
 		t.Fatalf("a starting run must be marked stopped before start: %+v %v", m, err)
 	}
 }
+
+// hq-57ol36: a caller that is not removing the worktree records its own
+// reason; StopForWorktree keeps the original text.
+func TestStopForWorktreeWithReasonRecordsTheCallersReason(t *testing.T) {
+	orig := stopStartingGrace
+	stopStartingGrace = 100 * time.Millisecond
+	defer func() { stopStartingGrace = orig }()
+	const why = "superseded by gt done rebase onto origin/main"
+	for _, c := range []struct {
+		reason, want string
+	}{
+		{why, "stopped before start: " + why},
+		{"", "stopped before start: polecat worktree being removed"},
+	} {
+		rig := t.TempDir()
+		path := filepath.Join(Dir(rig), "a.json")
+		if err := Save(path, &Marker{SchemaVersion: SchemaVersion, Worktree: "/rig/polecats/nuka/kasb_core", Status: StatusStarting,
+			CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)}); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		if c.reason == "" {
+			_, err = StopForWorktree(rig, "/rig/polecats/nuka/kasb_core", time.Second)
+		} else {
+			_, err = StopForWorktreeWithReason(rig, "/rig/polecats/nuka/kasb_core", time.Second, c.reason)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m, err := Load(path); err != nil || m.Reason != c.want {
+			t.Fatalf("reason %q, want %q (%v)", m.Reason, c.want, err)
+		}
+	}
+
+	rig := t.TempDir()
+	runner, _ := startRunner(t)
+	path := filepath.Join(Dir(rig), "a.json")
+	if err := Save(path, runnerMarker(t, runner.Process.Pid, "/rig/polecats/nuka/kasb_core", time.Now().UTC().Format(time.RFC3339Nano))); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := StopForWorktreeWithReason(rig, "/rig/polecats/nuka/kasb_core", 10*time.Second, why); err != nil || len(got) != 1 {
+		t.Fatalf("runner not stopped: %v %v", got, err)
+	}
+	if got := StopRequestReason(path); got != why {
+		t.Fatalf("stop-request reason %q, want %q", got, why)
+	}
+}

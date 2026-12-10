@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
 	"github.com/steveyegge/gastown/internal/asyncpreflight"
 	"github.com/steveyegge/gastown/internal/beads"
 	gitpkg "github.com/steveyegge/gastown/internal/git"
@@ -23,6 +24,7 @@ type fakeRebaseGit struct {
 	rebaseCalls int
 	abortCalls  int
 	conflicted  []string
+	abortErr    error
 }
 
 func (f *fakeRebaseGit) GetConflictingFiles() ([]string, error) {
@@ -36,7 +38,7 @@ func (f *fakeRebaseGit) Rebase(onto string) error {
 
 func (f *fakeRebaseGit) AbortRebase() error {
 	f.abortCalls++
-	return nil
+	return f.abortErr
 }
 
 // TestAutoRebaseOnTarget_GatingDecisions verifies the skip/rebase decision
@@ -128,8 +130,9 @@ func TestAutoRebaseOnTarget_GatingDecisions(t *testing.T) {
 // rebased head). Pre-verified, a receipt for HEAD and a staging approval for
 // HEAD still keep the head; a resubmission rebases only with a safe lease.
 func TestPlanDoneRebase_SkipMatrix(t *testing.T) {
-	lease := strings.Repeat("a", 40)
-	resubmit := doneRebaseInput{AsyncPreflight: true, AlreadyPushed: true, OwnBranch: true, LeaseHead: lease}
+	tip := strings.Repeat("a", 40)
+	resubmit := doneRebaseInput{AsyncPreflight: true, AlreadyPushed: true, OwnBranch: true, RemoteTip: tip}
+	const blocker = "origin's branch is at aaaaaaaa, which HEAD does not contain and gt did not push (last pushed none), so a rebased head cannot be pushed with a safe lease"
 	tests := []struct {
 		name       string
 		in         doneRebaseInput
@@ -138,23 +141,31 @@ func TestPlanDoneRebase_SkipMatrix(t *testing.T) {
 		wantLease  bool
 	}{
 		{name: "plain gt done rebases", in: doneRebaseInput{}},
+		{name: "plain gt done keeps the old rules on an existing remote branch", in: doneRebaseInput{RemoteTip: tip, LeaseBlocker: blocker}},
 		{name: "async without a receipt rebases", in: doneRebaseInput{AsyncPreflight: true}},
+		{name: "async on an own branch already on origin with a safe lease rebases", in: doneRebaseInput{AsyncPreflight: true, OwnBranch: true, RemoteTip: tip}},
+		{name: "async first push with origin at an unknown tip keeps the head", in: doneRebaseInput{AsyncPreflight: true, OwnBranch: true, RemoteTip: tip, LeaseBlocker: blocker},
+			wantSkip: true, wantReason: blocker},
+		{name: "async on a remote branch that is not the polecat's own", in: doneRebaseInput{AsyncPreflight: true, RemoteTip: tip},
+			wantSkip: true, wantReason: "origin already has the branch and it is not this polecat's own polecat/<name>/... branch, so a rebased head cannot be pushed with a lease"},
 		{name: "async with a receipt for HEAD keeps it", in: doneRebaseInput{AsyncPreflight: true, ReceiptCoversHead: true},
 			wantSkip: true, wantReason: "a passing preflight receipt covers HEAD"},
 		{name: "pre-verified keeps its own reason", in: doneRebaseInput{PreVerified: true, AsyncPreflight: true},
 			wantSkip: true, wantReason: "--pre-verified is set"},
 		{name: "staging-approved head is kept (kasb-wko88)", in: doneRebaseInput{AsyncPreflight: true, StagingApproved: true},
 			wantSkip: true, wantReason: "the source is staging-approved for HEAD; the Refinery rebases at landing"},
-		{name: "staging-approved wins over a resubmission lease", in: doneRebaseInput{AsyncPreflight: true, AlreadyPushed: true, OwnBranch: true, LeaseHead: lease, StagingApproved: true},
+		{name: "staging-approved wins over a resubmission lease", in: doneRebaseInput{AsyncPreflight: true, AlreadyPushed: true, OwnBranch: true, RemoteTip: tip, StagingApproved: true},
 			wantSkip: true, wantReason: "the source is staging-approved for HEAD; the Refinery rebases at landing"},
-		{name: "resubmission without async keeps the old skip", in: doneRebaseInput{AlreadyPushed: true, OwnBranch: true, LeaseHead: lease},
+		{name: "resubmission without async keeps the old skip", in: doneRebaseInput{AlreadyPushed: true, OwnBranch: true, RemoteTip: tip},
 			wantSkip: true, wantReason: "prior push checkpoint exists"},
 		{name: "async resubmission with a safe lease rebases and lease-pushes", in: resubmit, wantLease: true},
-		{name: "async resubmission with no recorded pushed tip", in: doneRebaseInput{AsyncPreflight: true, AlreadyPushed: true, OwnBranch: true},
-			wantSkip: true, wantReason: "prior push checkpoint exists but no pushed tip is recorded to lease against"},
-		{name: "async resubmission on a branch that is not the polecat's own", in: doneRebaseInput{AsyncPreflight: true, AlreadyPushed: true, LeaseHead: lease},
-			wantSkip: true, wantReason: "prior push checkpoint exists and the branch is not this polecat's own polecat/<name>/... branch, so it cannot be pushed with a lease"},
-		{name: "async resubmission with an MR bound to the pushed head", in: doneRebaseInput{AsyncPreflight: true, AlreadyPushed: true, OwnBranch: true, LeaseHead: lease, MRCheckpoint: true},
+		{name: "async resubmission with no safe lease", in: doneRebaseInput{AsyncPreflight: true, AlreadyPushed: true, OwnBranch: true, RemoteTip: tip, LeaseBlocker: blocker},
+			wantSkip: true, wantReason: blocker},
+		{name: "async resubmission with no branch on origin", in: doneRebaseInput{AsyncPreflight: true, AlreadyPushed: true, OwnBranch: true},
+			wantSkip: true, wantReason: "prior push checkpoint exists but origin has no such branch to lease against"},
+		{name: "async resubmission on a branch that is not the polecat's own", in: doneRebaseInput{AsyncPreflight: true, AlreadyPushed: true, RemoteTip: tip},
+			wantSkip: true, wantReason: "origin already has the branch and it is not this polecat's own polecat/<name>/... branch, so a rebased head cannot be pushed with a lease"},
+		{name: "async resubmission with an MR bound to the pushed head", in: doneRebaseInput{AsyncPreflight: true, AlreadyPushed: true, OwnBranch: true, RemoteTip: tip, MRCheckpoint: true},
 			wantSkip: true, wantReason: "prior push checkpoint exists and an MR is already recorded for the pushed head"},
 	}
 	for _, tt := range tests {
@@ -203,8 +214,46 @@ func TestStagingApprovalCoversHead(t *testing.T) {
 		{"label with other metadata keeps the head", issue([]string{"staging-approved"}, `{"x":1}`), true},
 	}
 	for _, c := range cases {
-		if got := stagingApprovalCoversHead(c.issue, head); got != c.want {
+		if got := stagingApprovalCoversHead(c.issue, head, nil); got != c.want {
 			t.Errorf("%s: got %v want %v", c.name, got, c.want)
+		}
+	}
+	// A different approved head counts only when the net-diff comparison says so.
+	approvedOther := issue([]string{"staging-approved"}, `{"staging_approved_head":"`+other+`"}`)
+	var asked [2]string
+	if !stagingApprovalCoversHead(approvedOther, head, func(a, h string) bool { asked = [2]string{a, h}; return true }) {
+		t.Fatal("a pure rebase of the approved head must be covered")
+	}
+	if asked != [2]string{other, head} {
+		t.Fatalf("compared %v, want approved then head", asked)
+	}
+	if stagingApprovalCoversHead(approvedOther, head, func(string, string) bool { return false }) {
+		t.Fatal("a different net diff must not be covered")
+	}
+}
+
+// TestDoneRebaseLease: the push after a rebase leases against origin's tip
+// when HEAD contains it or gt pushed it; anything else has no safe lease.
+func TestDoneRebaseLease(t *testing.T) {
+	h1, h2, head := strings.Repeat("1", 40), strings.Repeat("2", 40), strings.Repeat("3", 40)
+	ancestorOf := map[string]bool{h2: true} // h2 is an ancestor of head; h1 is not
+	isAncestor := func(a, d string) (bool, error) { return d == head && ancestorOf[a], nil }
+	cases := []struct {
+		name, remote, recorded string
+		wantLease              string
+		wantBlocked            bool
+	}{
+		{"no branch on origin", "", h1, "", false},
+		{"origin at HEAD", head, "", head, false},
+		{"origin pushed by hand, an ancestor of HEAD (lander needs-rebase)", h2, h1, h2, false},
+		{"origin at the tip gt pushed, HEAD rebased locally since", h1, h1, h1, false},
+		{"origin at an unknown tip", h1, h2, "", true},
+		{"origin at an unknown tip, nothing recorded", h1, "", "", true},
+	}
+	for _, c := range cases {
+		lease, blocker := doneRebaseLease(c.remote, c.recorded, head, isAncestor)
+		if lease != c.wantLease || (blocker != "") != c.wantBlocked {
+			t.Errorf("%s: lease=%q blocker=%q", c.name, lease, blocker)
 		}
 	}
 }
@@ -243,6 +292,37 @@ func TestAutoRebaseOnTarget_ConflictAborts(t *testing.T) {
 	}
 	if !strings.Contains(msg, "Conflicted files (1):\n  foo.txt\n") {
 		t.Errorf("error missing the conflicted files: %q", msg)
+	}
+}
+
+// Review defect 3: a failed abort is reported with the manual step, and a
+// refusal without conflicted files does not talk about resolving conflicts.
+func TestAutoRebaseOnTarget_AbortFailureAndNonConflictRefusal(t *testing.T) {
+	fake := &fakeRebaseGit{rebaseErr: errors.New("CONFLICT in foo.txt"), conflicted: []string{"foo.txt"}, abortErr: errors.New("no rebase in progress?")}
+	_, _, err := autoRebaseOnTarget(fake, "origin/main", 1, false, false)
+	if err == nil {
+		t.Fatal("want an error")
+	}
+	msg := err.Error()
+	for _, want := range []string{"could NOT be aborted (no rebase in progress?)", "run git rebase --abort first", "pushed nothing and started no preflight", "Resolve conflicts manually"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("missing %q:\n%s", want, msg)
+		}
+	}
+	if strings.Contains(msg, "The rebase was aborted") {
+		t.Errorf("must not claim the abort worked:\n%s", msg)
+	}
+
+	fake = &fakeRebaseGit{rebaseErr: errors.New("cannot rebase: You have unstaged changes.")}
+	_, _, err = autoRebaseOnTarget(fake, "origin/main", 1, false, false)
+	msg = err.Error()
+	if strings.Contains(strings.ToLower(msg), "resolve conflicts") || strings.Contains(msg, "Conflicted files") {
+		t.Errorf("a non-conflict refusal must not talk about conflicts:\n%s", msg)
+	}
+	for _, want := range []string{"cannot rebase: You have unstaged changes.", "without a file conflict", "The rebase was aborted", "rerun gt done"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("missing %q:\n%s", want, msg)
+		}
 	}
 }
 
@@ -534,6 +614,25 @@ func TestDoneRebase_AsyncBehindBranchPushesRebasedHead(t *testing.T) {
 	}
 }
 
+// planAsyncRebase runs the async-preflight rebase decision exactly as runDone
+// does: read origin's tip and gt's record, plan, then apply the lease.
+func (r *hqRebaseRig) planAsyncRebase(g *gitpkg.Git, alreadyPushed bool) (doneRebasePlan, doneRebaseLeaseState) {
+	r.t.Helper()
+	head := hqGit(r.t, r.clone, "rev-parse", "HEAD")
+	lease := readDoneRebaseLease(g, r.branch, head)
+	plan := planDoneRebase(doneRebaseInput{
+		AsyncPreflight: true, AlreadyPushed: alreadyPushed,
+		OwnBranch: gitpkg.IsOwnPolecatBranch(r.branch, "nux", "main"),
+		RemoteTip: lease.Remote, LeaseBlocker: lease.Blocker,
+	})
+	if !plan.Skip {
+		if why := lease.apply(g, r.branch); why != "" {
+			r.t.Fatalf("lease apply: %s", why)
+		}
+	}
+	return plan, lease
+}
+
 // A resubmission (the old head already pushed) rebases only with a lease: the
 // push replaces exactly the recorded tip with the rebased SHA (hq-57ol36).
 func TestDoneRebase_ResubmissionLeasePushesRebasedHead(t *testing.T) {
@@ -548,13 +647,9 @@ func TestDoneRebase_ResubmissionLeasePushesRebasedHead(t *testing.T) {
 	}
 	r.advanceMain(map[string]string{"main.txt": "landed\n"})
 
-	plan := planDoneRebase(doneRebaseInput{
-		AsyncPreflight: true, AlreadyPushed: true,
-		OwnBranch: gitpkg.IsOwnPolecatBranch(r.branch, "nux", "main"),
-		LeaseHead: g.LastPushed(r.branch),
-	})
-	if plan.Skip || !plan.LeasePush {
-		t.Fatalf("plan = %+v, want a lease-pushed rebase", plan)
+	plan, lease := r.planAsyncRebase(g, true)
+	if plan.Skip || !plan.LeasePush || lease.Lease != old {
+		t.Fatalf("plan = %+v lease = %+v, want a lease-pushed rebase against %s", plan, lease, old)
 	}
 	rebased, _, err := autoRebaseOnTarget(g, "origin/main", r.behind(), plan.Skip, false)
 	if err != nil || !rebased {
@@ -570,10 +665,142 @@ func TestDoneRebase_ResubmissionLeasePushesRebasedHead(t *testing.T) {
 	if got := r.originTip(); got != head || got == old {
 		t.Fatalf("origin at %s, want the rebased %s (old %s)", got, head, old)
 	}
+}
 
-	// Without a recorded tip the plan keeps the old skip.
-	if p := planDoneRebase(doneRebaseInput{AsyncPreflight: true, AlreadyPushed: true, OwnBranch: true}); !p.Skip || p.LeasePush {
-		t.Fatalf("no lease: plan = %+v, want skip", p)
+// Review defect 1: after a lander needs-rebase the polecat rebases and pushes
+// H2 by hand, so gt's record still says H1. gt done must lease against
+// origin's H2 (an ancestor of HEAD), not refuse the push as diverged.
+func TestDoneRebase_ManualPushResubmissionLeasesAgainstOrigin(t *testing.T) {
+	r := newHQRebaseRig(t, map[string]string{"README": "base\n"}, map[string]string{"work.txt": "work\n"})
+	g := gitpkg.NewGit(r.clone)
+	h1 := hqGit(t, r.clone, "rev-parse", "HEAD")
+	if err := g.Push("origin", r.branch+":"+r.branch, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.RecordLastPushed(r.branch, h1); err != nil {
+		t.Fatal(err)
+	}
+	r.advanceMain(map[string]string{"main.txt": "landed 1\n"})
+	hqGit(t, r.clone, "rebase", "-q", "origin/main")
+	h2 := hqGit(t, r.clone, "rev-parse", "HEAD")
+	hqGit(t, r.clone, "push", "-q", "--force-with-lease="+r.branch+":"+h1, "origin", r.branch+":"+r.branch)
+	r.advanceMain(map[string]string{"main2.txt": "landed 2\n"})
+
+	plan, lease := r.planAsyncRebase(g, true)
+	if plan.Skip || !plan.LeasePush || lease.Remote != h2 || lease.Lease != h2 {
+		t.Fatalf("plan = %+v lease = %+v, want a lease against origin's %s", plan, lease, h2)
+	}
+	if got := g.LastPushed(r.branch); got != h2 {
+		t.Fatalf("recorded lease %s, want origin's %s", got, h2)
+	}
+	rebased, _, err := autoRebaseOnTarget(g, "origin/main", r.behind(), plan.Skip, false)
+	if err != nil || !rebased {
+		t.Fatalf("rebased=%v err=%v", rebased, err)
+	}
+	head := hqGit(t, r.clone, "rev-parse", "HEAD")
+	if err := g.PushOwnBranchWithLease("origin", r.branch, "nux", "main"); err != nil {
+		t.Fatalf("lease push: %v", err)
+	}
+	if got := r.originTip(); got != head {
+		t.Fatalf("origin at %s, want the rebased %s", got, head)
+	}
+}
+
+// First submission of a branch the polecat already pushed by hand (no push
+// checkpoint, no record): the rebase runs and the hq-aeljas retry leases
+// against origin's tip.
+func TestDoneRebase_FirstSubmitOfHandPushedBranch(t *testing.T) {
+	r := newHQRebaseRig(t, map[string]string{"README": "base\n"}, map[string]string{"work.txt": "work\n"})
+	g := gitpkg.NewGit(r.clone)
+	h1 := hqGit(t, r.clone, "rev-parse", "HEAD")
+	hqGit(t, r.clone, "push", "-q", "origin", r.branch+":"+r.branch)
+	r.advanceMain(map[string]string{"main.txt": "landed\n"})
+
+	plan, lease := r.planAsyncRebase(g, false)
+	if plan.Skip || plan.LeasePush || lease.Lease != h1 {
+		t.Fatalf("plan = %+v lease = %+v, want a rebase leasing %s", plan, lease, h1)
+	}
+	if _, _, err := autoRebaseOnTarget(g, "origin/main", r.behind(), plan.Skip, false); err != nil {
+		t.Fatal(err)
+	}
+	head := hqGit(t, r.clone, "rev-parse", "HEAD")
+	pushErr := g.Push("origin", r.branch+":"+r.branch, false)
+	if pushErr == nil {
+		t.Fatal("the plain push must be refused as non-fast-forward")
+	}
+	if diverged, err := retryOwnBranchPushWithLease(g, pushErr, r.branch, "nux", "main"); err != nil || diverged {
+		t.Fatalf("lease retry: diverged=%v err=%v", diverged, err)
+	}
+	if got := r.originTip(); got != head {
+		t.Fatalf("origin at %s, want the rebased %s", got, head)
+	}
+}
+
+// Origin moved after gt read it (another push): the lease is refused, the push
+// is "diverged", and origin keeps the other push.
+func TestDoneRebase_RefusedLeaseIsDiverged(t *testing.T) {
+	r := newHQRebaseRig(t, map[string]string{"README": "base\n"}, map[string]string{"work.txt": "work\n"})
+	g := gitpkg.NewGit(r.clone)
+	h1 := hqGit(t, r.clone, "rev-parse", "HEAD")
+	if err := g.Push("origin", r.branch+":"+r.branch, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.RecordLastPushed(r.branch, h1); err != nil {
+		t.Fatal(err)
+	}
+	r.advanceMain(map[string]string{"main.txt": "landed\n"})
+	plan, _ := r.planAsyncRebase(g, true)
+	if plan.Skip {
+		t.Fatalf("plan = %+v", plan)
+	}
+	if _, _, err := autoRebaseOnTarget(g, "origin/main", r.behind(), plan.Skip, false); err != nil {
+		t.Fatal(err)
+	}
+	// Someone else pushes the branch after gt fetched.
+	other := filepath.Join(t.TempDir(), "other")
+	hqGit(t, filepath.Dir(other), "clone", "-q", "-b", r.branch, r.origin, other)
+	h3 := hqCommit(t, other, map[string]string{"other.txt": "x\n"}, "someone else")
+	hqGit(t, other, "push", "-q", "origin", r.branch)
+
+	err := g.PushOwnBranchWithLease("origin", r.branch, "nux", "main")
+	if err == nil || !gitpkg.IsDiverged(err) {
+		t.Fatalf("want a refused lease (diverged), got %v", err)
+	}
+	if got := r.originTip(); got != h3 {
+		t.Fatalf("origin at %s, want the other push %s kept", got, h3)
+	}
+
+	// With origin at a tip HEAD lacks and gt never pushed, the plan keeps the old skip.
+	hqGit(t, r.clone, "fetch", "-q", "origin")
+	plan, lease := r.planAsyncRebase(g, true)
+	if !plan.Skip || lease.Blocker == "" || plan.Reason != lease.Blocker {
+		t.Fatalf("plan = %+v lease = %+v, want the unknown-tip skip", plan, lease)
+	}
+}
+
+// Review defect 2: an approval for a head whose pure rebase is HEAD covers
+// HEAD (same patch-id of the net diff, as the lander's _same_net_diff); a
+// changed rebase or an approved head missing locally does not.
+func TestDoneRebase_SameNetDiffMatchesTheLander(t *testing.T) {
+	r := newHQRebaseRig(t, map[string]string{"README": "base\n"}, map[string]string{"work.txt": "work\n"})
+	approved := hqGit(t, r.clone, "rev-parse", "HEAD")
+	r.advanceMain(map[string]string{"main.txt": "landed\n"})
+	hqGit(t, r.clone, "rebase", "-q", "origin/main")
+	rebased := hqGit(t, r.clone, "rev-parse", "HEAD")
+	if !sameNetDiff(r.clone, "origin/main", approved, rebased) {
+		t.Fatal("a pure rebase of the approved head must have the same net diff")
+	}
+	src := &beads.Issue{ID: "kasb-x.1", Labels: []string{"staging-approved"},
+		Metadata: json.RawMessage(`{"staging_approved_head":"` + approved + `"}`)}
+	if !stagingApprovalCoversHead(src, rebased, func(a, h string) bool { return sameNetDiff(r.clone, "origin/main", a, h) }) {
+		t.Fatal("the approval must cover its pure rebase")
+	}
+	changed := hqCommit(t, r.clone, map[string]string{"work.txt": "work changed\n"}, "more work")
+	if sameNetDiff(r.clone, "origin/main", approved, changed) {
+		t.Fatal("a changed head must not match the approved net diff")
+	}
+	if sameNetDiff(r.clone, "origin/main", strings.Repeat("f", 40), rebased) {
+		t.Fatal("an approved head missing locally must not match")
 	}
 }
 
@@ -665,18 +892,92 @@ func TestRetireWorktreeAsyncPreflights(t *testing.T) {
 		}
 		return p
 	}
-	if why := retireWorktreeAsyncPreflights(rigPath, r.clone); why != "" {
+	if why := retireWorktreeAsyncPreflights(rigPath, top, "origin/main"); why != "" {
 		t.Fatalf("nothing running: %q", why)
 	}
 	mine := mk("kasb-x.1", top)
 	theirs := mk("kasb-y.1", filepath.Join(t.TempDir(), "other-polecat"))
-	if why := retireWorktreeAsyncPreflights(rigPath, r.clone); why != "" {
+	if why := retireWorktreeAsyncPreflights(rigPath, top, "origin/main"); why != "" {
 		t.Fatalf("retire: %q", why)
 	}
-	if m, _ := asyncpreflight.Load(mine); m == nil || m.Status != asyncpreflight.StatusError {
-		t.Fatalf("own run not retired: %+v", m)
+	if m, _ := asyncpreflight.Load(mine); m == nil || m.Status != asyncpreflight.StatusError ||
+		m.Reason != "stopped before start: superseded by gt done rebase onto origin/main" {
+		t.Fatalf("own run not retired with the rebase reason: %+v", m)
 	}
 	if m, _ := asyncpreflight.Load(theirs); m == nil || m.Status != asyncpreflight.StatusStarting {
 		t.Fatalf("another worktree's run was touched: %+v", m)
 	}
+}
+
+// Review defect 6: --async-preflight with a direct-merge convoy is refused
+// before any rebase or push (a direct merge has no MR for the preflight to
+// gate). Uses the routed-submit runDone harness with the source's
+// merge_strategy switched to direct.
+func TestRunDoneRefusesAsyncPreflightWithDirectMerge(t *testing.T) {
+	// runDone works in the symlink-resolved worktree path (macOS /private/var);
+	// the fixture's bd stub compares paths as created, so create them resolved.
+	if tmp, err := filepath.EvalSymlinks(os.TempDir()); err == nil {
+		t.Setenv("TMPDIR", tmp)
+	}
+	workDir, currentBeadsDir, ownerBeadsDir := setupRoutedSourceTestTown(t)
+	setupRoutedSubmitCommandTown(t, workDir)
+	setupRoutedSubmitGitRepo(t, workDir, false)
+	logPath := installSubmitSourceBDRecorder(t, currentBeadsDir, ownerBeadsDir)
+	bdPath, err := exec.LookPath("bd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(bdPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bdPath, []byte(strings.ReplaceAll(string(raw), "merge_strategy: mr", "merge_strategy: direct")), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resetDoneFlagsForTest(t)
+	oldAsync := doneAsyncPreflight
+	doneAsyncPreflight = true
+	t.Cleanup(func() { doneAsyncPreflight = oldAsync })
+	launches := stubLaunch(t, nil)
+	townRoot := routedSourceTestTownRoot(workDir)
+	settingsDir := filepath.Join(townRoot, "gastown", "settings")
+	if err := os.MkdirAll(settingsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(settingsDir, "config.json"), []byte(`{"type":"rig-settings","version":1,"delivery":{"submit_while_preflight":true}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GT_TEST_NUDGE_LOG", filepath.Join(t.TempDir(), "nudge.log"))
+	t.Setenv("GT_TOWN_ROOT", townRoot)
+	t.Setenv("GT_ROOT", townRoot)
+	t.Setenv("GT_ROLE", "gastown/polecats/refuge")
+	t.Setenv("GT_RIG", "gastown")
+	t.Setenv("GT_POLECAT", "refuge")
+	t.Setenv("BD_ACTOR", "gastown/polecats/refuge")
+	t.Chdir(workDir)
+	doneIssue = "bd-source"
+	doneCleanupStatus = "unpushed"
+	doneSkipVerify = true
+	updateAgentStateOnDoneFn = func(cwd, townRoot, exitType, issueID string) error { return nil }
+
+	cmd := &cobra.Command{}
+	if err := cmd.Flags().Parse([]string{"--", "--requirement", "R"}); err != nil {
+		t.Fatal(err)
+	}
+	err = runDone(cmd, cmd.Flags().Args())
+	if err == nil || !strings.Contains(err.Error(), "--async-preflight does not apply to the direct merge strategy") {
+		t.Fatalf("want the direct-merge refusal, got %v", err)
+	}
+	if len(*launches) != 0 {
+		t.Fatalf("no preflight may start: %v", *launches)
+	}
+	remote := strings.TrimSpace(hqGit(t, workDir, "ls-remote", "origin"))
+	if strings.Contains(remote, "feature/routed-submit") {
+		t.Fatalf("nothing may be pushed: %s", remote)
+	}
+	if mainTip := hqGit(t, workDir, "rev-parse", "origin/main"); !strings.Contains(remote, mainTip+"\trefs/heads/main") {
+		t.Fatalf("main moved: %s", remote)
+	}
+	log := readSubmitSourceBDLog(t, logPath)
+	assertBDLogNotContains(t, log, currentBeadsDir, "create --json")
 }

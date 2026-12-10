@@ -1138,6 +1138,26 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 			}
 		}
 
+		// hq-57ol36 review: refuse --async-preflight combinations it cannot gate,
+		// before any rebase or push. A conflict-remediation resubmission resumes
+		// an existing MR, and a direct-merge convoy pushes straight to the target
+		// with no MR, so no detached preflight could hold either back.
+		if doneAsyncPreflight {
+			if conflictTask != nil {
+				return fmt.Errorf("--async-preflight does not apply to a conflict-remediation resubmission; run the preflight, then gt done")
+			}
+			var asyncConvoy *ConvoyInfo
+			if sourceIssueForNoMerge != nil {
+				asyncConvoy = getConvoyInfoFromSourceIssue(sourceIssueForNoMerge)
+			}
+			if asyncConvoy == nil && issueID != "" {
+				asyncConvoy = getConvoyInfoForIssue(issueID)
+			}
+			if asyncConvoy != nil && asyncConvoy.MergeStrategy == "direct" {
+				return fmt.Errorf("--async-preflight does not apply to the direct merge strategy (convoy %s pushes straight to %s with no MR for the preflight to gate); run the preflight, then gt done without --async-preflight", asyncConvoy.ID, defaultBranch)
+			}
+		}
+
 		// If no commits ahead, work was likely already merged or is a legitimate
 		// report-only completion. Fork-backed rigs must not infer success from fork main.
 		// For polecats, zero commits usually means the polecat sleepwalked through
@@ -1303,21 +1323,40 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 			// push, so it proves the rebased head. A head the source bead is
 			// staging-approved for still keeps it, which was kasb-wko88's real
 			// concern. A resubmission rebases only with a safe lease push.
+			// The push after a rebase leases against origin's tip of the branch
+			// as just fetched, not only gt's own record: the polecat may have
+			// pushed a rebase by hand (a lander needs-rebase) since gt last did.
+			if fetchRemote != "origin" {
+				_ = g.Fetch("origin")
+			}
+			lease := readDoneRebaseLease(g, branch, headSHA)
+			stagingApproved := stagingApprovalCoversHead(sourceIssueForNoMerge, headSHA, func(approved, head string) bool {
+				return sameNetDiff(cwd, contaminationBase, approved, head)
+			})
 			plan := planDoneRebase(doneRebaseInput{
 				PreVerified:       donePreVerified,
 				ReceiptCoversHead: receiptSkip,
-				StagingApproved:   stagingApprovalCoversHead(sourceIssueForNoMerge, headSHA),
+				StagingApproved:   stagingApproved,
 				AsyncPreflight:    doneAsyncPreflight,
 				AlreadyPushed:     alreadyPushed,
 				OwnBranch:         git.IsOwnPolecatBranch(branch, polecatName, defaultBranch),
-				LeaseHead:         g.LastPushed(branch),
+				RemoteTip:         lease.Remote,
+				LeaseBlocker:      lease.Blocker,
 				MRCheckpoint:      checkpoints[CheckpointMRCreated] != "",
 			})
 			if !plan.Skip && doneAsyncPreflight {
 				// A detached preflight still running in this worktree would
 				// test files the rebase rewrites; retire it first (existing
-				// asyncpreflight stop path, never a direct signal).
-				if why := retireWorktreeAsyncPreflights(filepath.Join(townRoot, rigName), cwd); why != "" {
+				// asyncpreflight stop path, never a direct signal). cwd is
+				// runDone's validated polecat git root.
+				if why := retireWorktreeAsyncPreflights(filepath.Join(townRoot, rigName), cwd, contaminationBase); why != "" {
+					plan = doneRebasePlan{Skip: true, Reason: why}
+				}
+			}
+			if !plan.Skip && doneAsyncPreflight {
+				// Lease the push (PushOwnBranchWithLease, and the hq-aeljas retry)
+				// against origin's actual tip, which HEAD contains.
+				if why := lease.apply(g, branch); why != "" {
 					plan = doneRebasePlan{Skip: true, Reason: why}
 				}
 			}
@@ -1909,9 +1948,7 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 		// kasb-eel8t.6: start the detached preflight before any MR exists, so a
 		// failure to start leaves no MR and the polecat runs it synchronously.
 		if doneAsyncPreflight && asyncPF == nil {
-			if conflictTask != nil {
-				return fmt.Errorf("--async-preflight does not apply to a conflict-remediation resubmission; run the preflight, then gt done")
-			}
+			// (A conflict-remediation resubmission was refused before the push.)
 			worktreeRoot, rootErr := gitOutput(cwd, "rev-parse", "--show-toplevel")
 			if rootErr != nil {
 				return fmt.Errorf("--async-preflight: resolving worktree root: %w", rootErr)

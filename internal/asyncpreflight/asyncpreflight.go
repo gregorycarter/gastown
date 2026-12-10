@@ -652,6 +652,18 @@ func firstNonEmpty(values ...string) string {
 // It returns what it stopped, and an error if a runner is still alive at the
 // deadline, so the caller refuses to remove the worktree.
 func StopForWorktree(rigPath, root string, wait time.Duration) ([]string, error) {
+	return stopForWorktree(rigPath, root, wait, "polecat worktree being removed", "")
+}
+
+// StopForWorktreeWithReason is StopForWorktree for a caller that is not
+// removing the worktree (hq-57ol36: gt done rebasing it). reason replaces
+// "polecat worktree being removed" on a starting run and is recorded in a
+// running run's stop-request sidecar and log.
+func StopForWorktreeWithReason(rigPath, root string, wait time.Duration, reason string) ([]string, error) {
+	return stopForWorktree(rigPath, root, wait, reason, reason)
+}
+
+func stopForWorktree(rigPath, root string, wait time.Duration, startingReason, stopReason string) ([]string, error) {
 	start := time.Now()
 	deadline := start.Add(wait)
 	minUntil := start
@@ -671,7 +683,7 @@ func StopForWorktree(rigPath, root string, wait time.Duration) ([]string, error)
 			switch m.Status {
 			case StatusStarting:
 				m.Status = StatusError
-				m.Reason = "stopped before start: polecat worktree being removed"
+				m.Reason = "stopped before start: " + startingReason
 				if Save(p, m) == nil {
 					stopped = append(stopped, fmt.Sprintf("%s@%s (not started)", m.Source, short(m.Head)))
 					if t := time.Now().Add(stopStartingGrace); t.After(minUntil) {
@@ -684,7 +696,17 @@ func StopForWorktree(rigPath, root string, wait time.Duration) ([]string, error)
 				}
 				alive++
 				if !signalled[m.PID] {
-					_ = os.WriteFile(StopRequestPath(p), []byte(time.Now().UTC().Format(time.RFC3339Nano)+"\n"), 0o644)
+					if stopReason == "" {
+						_ = os.WriteFile(StopRequestPath(p), []byte(time.Now().UTC().Format(time.RFC3339Nano)+"\n"), 0o644)
+					} else {
+						writeStopRequest(p, stopReason)
+						if m.Log != "" {
+							if f, err := os.OpenFile(m.Log, os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
+								fmt.Fprintf(f, "%s gt asked the runner (pid %d) to stop: %s\n", time.Now().UTC().Format(time.RFC3339Nano), m.PID, stopReason)
+								_ = f.Close()
+							}
+						}
+					}
 					if killProcess(m.PID, syscall.SIGTERM) == nil {
 						signalled[m.PID] = true
 						stopped = append(stopped, fmt.Sprintf("%s@%s (pid %d)", m.Source, short(m.Head), m.PID))

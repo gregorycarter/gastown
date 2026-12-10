@@ -1,9 +1,11 @@
 package cmd
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/steveyegge/gastown/internal/asyncpreflight"
 	"github.com/steveyegge/gastown/internal/beads"
+	"github.com/steveyegge/gastown/internal/git"
 )
 
 // rebaseGit is the subset of *git.Git that autoRebaseOnTarget needs. Defined as
@@ -54,14 +57,17 @@ func autoRebaseOnTarget(g rebaseGit, base string, behind int, preVerified, alrea
 	fmt.Printf("→ Auto-rebasing onto %s (%d commits behind)\n", base, behind)
 	if rebaseErr := g.Rebase(base); rebaseErr != nil {
 		conflicted, _ := g.GetConflictingFiles()
-		_ = g.AbortRebase()
-		return false, "", rebaseConflictError(base, rebaseErr, conflicted)
+		abortErr := g.AbortRebase()
+		return false, "", rebaseFailureError(base, rebaseErr, conflicted, abortErr)
 	}
 	return true, "", nil
 }
 
-// rebaseConflictError is the polecat-facing error for a failed auto-rebase.
-func rebaseConflictError(base string, rebaseErr error, conflicted []string) error {
+// rebaseFailureError is the polecat-facing error for a failed auto-rebase:
+// the conflicted files (collected before the abort), whether the abort itself
+// worked, and the steps to rerun. gt done returns it before any push or
+// preflight start.
+func rebaseFailureError(base string, rebaseErr error, conflicted []string, abortErr error) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "auto-rebase onto %s failed: %v\n", base, rebaseErr)
 	if len(conflicted) > 0 {
@@ -70,8 +76,17 @@ func rebaseConflictError(base string, rebaseErr error, conflicted []string) erro
 			fmt.Fprintf(&b, "  %s\n", f)
 		}
 	}
-	b.WriteString("The rebase was aborted; gt done pushed nothing and started no preflight.\n")
-	fmt.Fprintf(&b, "Resolve conflicts manually (git fetch origin && git rebase %s), fix each conflicted file, git add it, git rebase --continue, commit the resolution, then rerun gt done with the same flags.", base)
+	if abortErr != nil {
+		fmt.Fprintf(&b, "The rebase could NOT be aborted (%v); run git rebase --abort first and check git status.\n", abortErr)
+		b.WriteString("gt done pushed nothing and started no preflight.\n")
+	} else {
+		b.WriteString("The rebase was aborted; gt done pushed nothing and started no preflight.\n")
+	}
+	if len(conflicted) > 0 {
+		fmt.Fprintf(&b, "Resolve conflicts manually (git fetch origin && git rebase %s), fix each conflicted file, git add it, git rebase --continue, commit the resolution, then rerun gt done with the same flags.", base)
+	} else {
+		fmt.Fprintf(&b, "git refused the rebase without a file conflict (see its error above). Fix that cause, rebase by hand (git fetch origin && git rebase %s), then rerun gt done with the same flags.", base)
+	}
 	return fmt.Errorf("%s", b.String())
 }
 
@@ -110,9 +125,12 @@ type doneRebaseInput struct {
 	// OwnBranch: the branch is this polecat's own polecat/<name>/... branch,
 	// the only kind gt may push with a lease (git.IsOwnPolecatBranch).
 	OwnBranch bool
-	// LeaseHead is the tip gt last pushed and verified for the branch
-	// (git.LastPushed), the lease of the push after a resubmission rebase.
-	LeaseHead string
+	// RemoteTip is refs/remotes/origin/<branch> after the fetch ("" when origin
+	// has no such branch).
+	RemoteTip string
+	// LeaseBlocker is doneRebaseLease's reason why no safe lease exists for
+	// RemoteTip ("" when there is one or origin has no branch).
+	LeaseBlocker string
 	// MRCheckpoint: an MR checkpoint exists; it is bound to the pushed head.
 	MRCheckpoint bool
 }
@@ -123,18 +141,21 @@ type doneRebasePlan struct {
 	Reason string // why, when Skip
 	// LeasePush: rebasing a head that was already pushed. The push checkpoint
 	// must not be reused; gt done pushes the branch with --force-with-lease
-	// against LeaseHead, after retiring the worktree's async preflight runs.
+	// against origin's tip, after retiring the worktree's async preflight runs.
 	LeasePush bool
 }
 
 // planDoneRebase decides whether gt done rebases a behind branch before it
 // pushes (and, with --async-preflight, before it starts the preflight).
 //
-// A resubmission (a prior push checkpoint) rebases only with --async-preflight
-// and only when the push can be lease-guarded against the previously pushed
-// head and no MR is bound to that head yet; otherwise it keeps the old skip
-// and says why. The caller must also retire the worktree's async preflight
-// runs before the rebase, and skip it if that fails.
+// Without --async-preflight the old rules stand (gh#3400): a resubmission
+// keeps its pushed head. With it, a branch that already exists on origin is
+// rebased only when the push afterwards can be lease-guarded against origin's
+// tip (the polecat's own branch, and a tip HEAD contains or gt pushed itself);
+// a resubmission additionally needs no MR bound to the pushed head. Otherwise
+// the old skip stands and the reason is printed. The caller must also retire
+// the worktree's async preflight runs before the rebase, and skip it if that
+// fails.
 func planDoneRebase(in doneRebaseInput) doneRebasePlan {
 	if skip, why := doneRebaseSkip(in.PreVerified, in.ReceiptCoversHead, in.StagingApproved); skip {
 		if why == "" {
@@ -142,29 +163,101 @@ func planDoneRebase(in doneRebaseInput) doneRebasePlan {
 		}
 		return doneRebasePlan{Skip: true, Reason: why}
 	}
+	if !in.AsyncPreflight {
+		if in.AlreadyPushed {
+			return doneRebasePlan{Skip: true, Reason: "prior push checkpoint exists"}
+		}
+		return doneRebasePlan{}
+	}
+	if in.RemoteTip != "" {
+		switch {
+		case !in.OwnBranch:
+			return doneRebasePlan{Skip: true, Reason: "origin already has the branch and it is not this polecat's own polecat/<name>/... branch, so a rebased head cannot be pushed with a lease"}
+		case in.LeaseBlocker != "":
+			return doneRebasePlan{Skip: true, Reason: in.LeaseBlocker}
+		}
+	}
 	if !in.AlreadyPushed {
 		return doneRebasePlan{}
 	}
 	switch {
-	case !in.AsyncPreflight:
-		return doneRebasePlan{Skip: true, Reason: "prior push checkpoint exists"}
-	case !in.OwnBranch:
-		return doneRebasePlan{Skip: true, Reason: "prior push checkpoint exists and the branch is not this polecat's own polecat/<name>/... branch, so it cannot be pushed with a lease"}
-	case in.LeaseHead == "":
-		return doneRebasePlan{Skip: true, Reason: "prior push checkpoint exists but no pushed tip is recorded to lease against"}
+	case in.RemoteTip == "":
+		return doneRebasePlan{Skip: true, Reason: "prior push checkpoint exists but origin has no such branch to lease against"}
 	case in.MRCheckpoint:
 		return doneRebasePlan{Skip: true, Reason: "prior push checkpoint exists and an MR is already recorded for the pushed head"}
 	}
 	return doneRebasePlan{LeasePush: true}
 }
 
+// doneRebaseLease picks the origin tip the push after a rebase leases against
+// (hq-57ol36 review). remote is refs/remotes/origin/<branch> after the fetch,
+// recorded the tip gt last pushed (git.LastPushed), head the pre-rebase HEAD.
+//   - no remote branch: no lease is needed ("", "");
+//   - origin's tip is HEAD or an ancestor of it (including a tip the polecat
+//     pushed by hand, e.g. after a lander needs-rebase): lease against it;
+//     nothing on origin is lost;
+//   - origin's tip is the one gt last pushed (the polecat rebased locally since):
+//     lease against it, the hq-aeljas case;
+//   - anything else: no safe lease; the reason keeps the old skip.
+func doneRebaseLease(remote, recorded, head string, isAncestor func(ancestor, descendant string) (bool, error)) (lease, blocker string) {
+	if remote == "" {
+		return "", ""
+	}
+	if remote == head {
+		return remote, ""
+	}
+	if ok, err := isAncestor(remote, head); err == nil && ok {
+		return remote, ""
+	}
+	if recorded != "" && recorded == remote {
+		return remote, ""
+	}
+	return "", fmt.Sprintf("origin's branch is at %s, which HEAD does not contain and gt did not push (last pushed %s), so a rebased head cannot be pushed with a safe lease",
+		shortDoneSHA(remote), firstNonEmpty(shortDoneSHA(recorded), "none"))
+}
+
+// doneRebaseLeaseState is origin's tip of the branch, gt's recorded tip and
+// the lease doneRebaseLease chose (hq-57ol36 review).
+type doneRebaseLeaseState struct {
+	Remote, Recorded, Lease, Blocker string
+}
+
+// readDoneRebaseLease reads refs/remotes/origin/<branch> (as just fetched) and
+// gt's recorded last-pushed tip, and picks the lease for head.
+func readDoneRebaseLease(g *git.Git, branch, head string) doneRebaseLeaseState {
+	var st doneRebaseLeaseState
+	if tip, err := g.Rev("refs/remotes/origin/" + branch); err == nil {
+		st.Remote = tip
+	}
+	st.Recorded = g.LastPushed(branch)
+	st.Lease, st.Blocker = doneRebaseLease(st.Remote, st.Recorded, head, g.IsAncestor)
+	return st
+}
+
+// apply records the chosen lease as gt's last-pushed tip when it differs, so
+// the lease push leases against origin's actual tip. It returns "" or the
+// reason to skip the rebase.
+func (st doneRebaseLeaseState) apply(g *git.Git, branch string) string {
+	if st.Lease == "" || st.Lease == st.Recorded {
+		return ""
+	}
+	if err := g.RecordLastPushed(branch, st.Lease); err != nil {
+		return fmt.Sprintf("could not record origin's tip %s as the push lease (%v)", shortDoneSHA(st.Lease), err)
+	}
+	fmt.Printf("→ Push lease set to origin's tip %s (gt last pushed %s)\n", shortDoneSHA(st.Lease), firstNonEmpty(shortDoneSHA(st.Recorded), "none"))
+	return ""
+}
+
 // stagingApprovalCoversHead reports whether the source bead's staging approval
 // binds head (hq-57ol36). The staging owner's approval sets the label
-// staging-approved and the metadata staging_approved_head (full sha); the
-// lander releases a staging hold only for that head or a pure rebase of it.
-// An approval for another head does not cover this one. A label without a
-// recorded head cannot be bound, so it counts as covering (keep the head).
-func stagingApprovalCoversHead(source *beads.Issue, head string) bool {
+// staging-approved and the metadata staging_approved_head (full sha). Like
+// the lander (bin/bt_land.sh _approval_covers_head and _same_net_diff), the
+// approval covers head when it names head, or when sameNetDiff reports that
+// the approved head and head have the same net diff against the target (a
+// pure rebase of the approved head). An approval for another change does not
+// cover head. A label without a recorded head cannot be bound, so it counts
+// as covering (keep the head).
+func stagingApprovalCoversHead(source *beads.Issue, head string, sameNetDiff func(approved, head string) bool) bool {
 	if source == nil || !beads.HasLabel(source, "staging-approved") {
 		return false
 	}
@@ -178,7 +271,52 @@ func stagingApprovalCoversHead(source *beads.Issue, head string) bool {
 	if approved == "" {
 		return true
 	}
-	return head != "" && len(approved) >= 7 && strings.HasPrefix(head, approved)
+	if head == "" {
+		return false
+	}
+	if len(approved) >= 7 && strings.HasPrefix(head, approved) {
+		return true
+	}
+	return sameNetDiff != nil && sameNetDiff(approved, head)
+}
+
+// sameNetDiff mirrors the lander's _same_net_diff (bin/bt_land.sh): both
+// commits must exist locally, and git diff <target>...<commit> piped through
+// git patch-id --verbatim must give the same, non-empty id for both. A missing
+// approved commit is false, so only the exact sha then covers HEAD.
+func sameNetDiff(dir, target, a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	for _, c := range []string{a, b} {
+		if _, err := gitOutput(dir, "cat-file", "-e", c+"^{commit}"); err != nil {
+			return false
+		}
+	}
+	pa, pb := netDiffPatchID(dir, target, a), netDiffPatchID(dir, target, b)
+	return pa != "" && pa == pb
+}
+
+// netDiffPatchID is the first field of git diff <target>...<head> | git patch-id --verbatim.
+func netDiffPatchID(dir, target, head string) string {
+	diff := exec.Command("git", "diff", target+"..."+head)
+	diff.Dir = dir
+	out, err := diff.Output()
+	if err != nil {
+		return ""
+	}
+	pid := exec.Command("git", "patch-id", "--verbatim")
+	pid.Dir = dir
+	pid.Stdin = bytes.NewReader(out)
+	idOut, err := pid.Output()
+	if err != nil {
+		return ""
+	}
+	fields := strings.Fields(string(idOut))
+	if len(fields) == 0 {
+		return ""
+	}
+	return fields[0]
 }
 
 // doneRebaseRetireWait bounds how long gt done waits for a stopped async
@@ -186,14 +324,15 @@ func stagingApprovalCoversHead(source *beads.Issue, head string) bool {
 var doneRebaseRetireWait = 45 * time.Second
 
 // retireWorktreeAsyncPreflights stops any async preflight still using the
-// worktree that contains cwd, through the existing asyncpreflight stop path
-// (stop request + the recorded runner, never a process tree), so a rebase does
-// not rewrite files under a running preflight (hq-57ol36). It returns "" when
-// nothing is left running, or the reason to keep the old skip instead.
-func retireWorktreeAsyncPreflights(rigPath, cwd string) string {
-	root, err := gitOutput(cwd, "rev-parse", "--show-toplevel")
-	if err != nil || root == "" {
-		return fmt.Sprintf("cannot resolve the worktree root to retire its async preflight runs (%v)", err)
+// polecat worktree root (runDone's validated git root, never one re-resolved
+// from a path that could be a .git-less skeleton), through the existing
+// asyncpreflight stop path (stop request + the recorded runner, never a process
+// tree), so a rebase does not rewrite files under a running preflight
+// (hq-57ol36). It returns "" when nothing is left running, or the reason to
+// keep the old skip instead.
+func retireWorktreeAsyncPreflights(rigPath, root, target string) string {
+	if strings.TrimSpace(root) == "" {
+		return "no validated worktree root to retire its async preflight runs"
 	}
 	active, err := asyncpreflight.ActiveForWorktree(rigPath, root, time.Now())
 	if err != nil {
@@ -202,7 +341,7 @@ func retireWorktreeAsyncPreflights(rigPath, cwd string) string {
 	if active == "" {
 		return ""
 	}
-	stopped, stopErr := asyncpreflight.StopForWorktree(rigPath, root, doneRebaseRetireWait)
+	stopped, stopErr := asyncpreflight.StopForWorktreeWithReason(rigPath, root, doneRebaseRetireWait, "superseded by gt done rebase onto "+target)
 	for _, run := range stopped {
 		fmt.Printf("→ Retired async preflight %s before rebasing\n", run)
 	}
