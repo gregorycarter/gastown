@@ -23,6 +23,7 @@ type rebaseGit interface {
 	Rebase(onto string) error
 	AbortRebase() error
 	GetConflictingFiles() ([]string, error)
+	RebaseInProgress() (bool, error)
 }
 
 // autoRebaseOnTarget rebases the current branch onto base when the branch is
@@ -57,8 +58,20 @@ func autoRebaseOnTarget(g rebaseGit, base string, behind int, preVerified, alrea
 	fmt.Printf("→ Auto-rebasing onto %s (%d commits behind)\n", base, behind)
 	if rebaseErr := g.Rebase(base); rebaseErr != nil {
 		conflicted, _ := g.GetConflictingFiles()
-		abortErr := g.AbortRebase()
-		return false, "", rebaseFailureError(base, rebaseErr, conflicted, abortErr)
+		// Abort only a rebase that actually started: git refuses some rebases
+		// before starting (unstaged changes), and then --abort itself fails
+		// with "no rebase in progress". If the check fails, try the abort.
+		started, checkErr := g.RebaseInProgress()
+		var abortErr error
+		if started || checkErr != nil {
+			abortErr = g.AbortRebase()
+			if abortErr != nil && checkErr != nil && strings.Contains(abortErr.Error(), "no rebase in progress") {
+				started, abortErr = false, nil
+			} else if checkErr != nil {
+				started = true
+			}
+		}
+		return false, "", rebaseFailureError(base, rebaseErr, conflicted, started, abortErr)
 	}
 	return true, "", nil
 }
@@ -67,7 +80,7 @@ func autoRebaseOnTarget(g rebaseGit, base string, behind int, preVerified, alrea
 // the conflicted files (collected before the abort), whether the abort itself
 // worked, and the steps to rerun. gt done returns it before any push or
 // preflight start.
-func rebaseFailureError(base string, rebaseErr error, conflicted []string, abortErr error) error {
+func rebaseFailureError(base string, rebaseErr error, conflicted []string, started bool, abortErr error) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "auto-rebase onto %s failed: %v\n", base, rebaseErr)
 	if len(conflicted) > 0 {
@@ -76,10 +89,13 @@ func rebaseFailureError(base string, rebaseErr error, conflicted []string, abort
 			fmt.Fprintf(&b, "  %s\n", f)
 		}
 	}
-	if abortErr != nil {
+	switch {
+	case !started:
+		b.WriteString("git did not start the rebase, so there was nothing to abort; gt done pushed nothing and started no preflight.\n")
+	case abortErr != nil:
 		fmt.Fprintf(&b, "The rebase could NOT be aborted (%v); run git rebase --abort first and check git status.\n", abortErr)
 		b.WriteString("gt done pushed nothing and started no preflight.\n")
-	} else {
+	default:
 		b.WriteString("The rebase was aborted; gt done pushed nothing and started no preflight.\n")
 	}
 	if len(conflicted) > 0 {

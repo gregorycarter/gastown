@@ -1973,6 +1973,25 @@ func (g *Git) GetConflictingFiles() ([]string, error) {
 	return result, nil
 }
 
+// RebaseInProgress reports whether a rebase is stopped in this worktree (its
+// rebase-merge or rebase-apply state directory exists). A rebase git refused
+// before starting (e.g. unstaged changes) leaves neither (hq-57ol36).
+func (g *Git) RebaseInProgress() (bool, error) {
+	for _, name := range []string{"rebase-merge", "rebase-apply"} {
+		p, err := g.run("rev-parse", "--git-path", name)
+		if err != nil {
+			return false, err
+		}
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(g.workDir, p)
+		}
+		if _, statErr := os.Stat(p); statErr == nil {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // AbortRebase aborts a rebase in progress.
 func (g *Git) AbortRebase() error {
 	_, err := g.run("rebase", "--abort")

@@ -1345,18 +1345,20 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 				MRCheckpoint:      checkpoints[CheckpointMRCreated] != "",
 			})
 			if !plan.Skip && doneAsyncPreflight {
+				// Lease the push (PushOwnBranchWithLease, and the hq-aeljas retry)
+				// against origin's actual tip, which HEAD contains. Before the retire
+				// step, so a failure here skips the rebase without stopping a
+				// valid preflight.
+				if why := lease.apply(g, branch); why != "" {
+					plan = doneRebasePlan{Skip: true, Reason: why}
+				}
+			}
+			if !plan.Skip && doneAsyncPreflight {
 				// A detached preflight still running in this worktree would
 				// test files the rebase rewrites; retire it first (existing
 				// asyncpreflight stop path, never a direct signal). cwd is
 				// runDone's validated polecat git root.
 				if why := retireWorktreeAsyncPreflights(filepath.Join(townRoot, rigName), cwd, contaminationBase); why != "" {
-					plan = doneRebasePlan{Skip: true, Reason: why}
-				}
-			}
-			if !plan.Skip && doneAsyncPreflight {
-				// Lease the push (PushOwnBranchWithLease, and the hq-aeljas retry)
-				// against origin's actual tip, which HEAD contains.
-				if why := lease.apply(g, branch); why != "" {
 					plan = doneRebasePlan{Skip: true, Reason: why}
 				}
 			}

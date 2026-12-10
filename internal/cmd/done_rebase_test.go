@@ -25,6 +25,11 @@ type fakeRebaseGit struct {
 	abortCalls  int
 	conflicted  []string
 	abortErr    error
+	notStarted  bool // git refused the rebase before starting it
+}
+
+func (f *fakeRebaseGit) RebaseInProgress() (bool, error) {
+	return f.rebaseErr != nil && !f.notStarted, nil
 }
 
 func (f *fakeRebaseGit) GetConflictingFiles() ([]string, error) {
@@ -295,9 +300,9 @@ func TestAutoRebaseOnTarget_ConflictAborts(t *testing.T) {
 	}
 }
 
-// Review defect 3: a failed abort is reported with the manual step, and a
-// refusal without conflicted files does not talk about resolving conflicts.
-func TestAutoRebaseOnTarget_AbortFailureAndNonConflictRefusal(t *testing.T) {
+// Review defect 3: a failed abort of a rebase that did start is reported with
+// the manual step.
+func TestAutoRebaseOnTarget_AbortFailure(t *testing.T) {
 	fake := &fakeRebaseGit{rebaseErr: errors.New("CONFLICT in foo.txt"), conflicted: []string{"foo.txt"}, abortErr: errors.New("no rebase in progress?")}
 	_, _, err := autoRebaseOnTarget(fake, "origin/main", 1, false, false)
 	if err == nil {
@@ -313,16 +318,42 @@ func TestAutoRebaseOnTarget_AbortFailureAndNonConflictRefusal(t *testing.T) {
 		t.Errorf("must not claim the abort worked:\n%s", msg)
 	}
 
-	fake = &fakeRebaseGit{rebaseErr: errors.New("cannot rebase: You have unstaged changes.")}
-	_, _, err = autoRebaseOnTarget(fake, "origin/main", 1, false, false)
-	msg = err.Error()
-	if strings.Contains(strings.ToLower(msg), "resolve conflicts") || strings.Contains(msg, "Conflicted files") {
-		t.Errorf("a non-conflict refusal must not talk about conflicts:\n%s", msg)
+}
+
+// Re-review D1: git refuses a rebase with a modified tracked file before it
+// starts, so there is nothing to abort. The polecat must not be told the abort
+// failed or asked to resolve conflicts; git's own error is quoted.
+func TestAutoRebaseOnTarget_RealRepoRefusedBeforeStart(t *testing.T) {
+	r := newHQRebaseRig(t, map[string]string{"README": "base\n", "runtime.txt": "v0\n"}, map[string]string{"work.txt": "work\n"})
+	r.advanceMain(map[string]string{"main.txt": "landed\n"})
+	writeRepoFile(t, r.clone, "runtime.txt", "dirty\n") // modified, not committed
+	g := gitpkg.NewGit(r.clone)
+	old := hqGit(t, r.clone, "rev-parse", "HEAD")
+
+	rebased, skip, err := autoRebaseOnTarget(g, "origin/main", r.behind(), false, false)
+	if err == nil || rebased || skip != "" {
+		t.Fatalf("want a refusal, got rebased=%v skip=%q err=%v", rebased, skip, err)
 	}
-	for _, want := range []string{"cannot rebase: You have unstaged changes.", "without a file conflict", "The rebase was aborted", "rerun gt done"} {
+	msg := err.Error()
+	for _, want := range []string{"auto-rebase onto origin/main failed", "git did not start the rebase, so there was nothing to abort",
+		"pushed nothing and started no preflight", "without a file conflict", "rerun gt done"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("missing %q:\n%s", want, msg)
 		}
+	}
+	for _, bad := range []string{"could NOT be aborted", "Resolve conflicts", "resolve conflicts", "Conflicted files", "The rebase was aborted"} {
+		if strings.Contains(msg, bad) {
+			t.Errorf("must not say %q:\n%s", bad, msg)
+		}
+	}
+	if !strings.Contains(strings.ToLower(msg), "unstaged changes") && !strings.Contains(msg, "runtime.txt") {
+		t.Errorf("git's own refusal must be quoted:\n%s", msg)
+	}
+	if got := hqGit(t, r.clone, "rev-parse", "HEAD"); got != old {
+		t.Fatalf("HEAD moved to %s", got)
+	}
+	if inProgress, err := g.RebaseInProgress(); err != nil || inProgress {
+		t.Fatalf("no rebase may be left in progress: %v %v", inProgress, err)
 	}
 }
 
