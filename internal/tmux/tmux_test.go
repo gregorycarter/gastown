@@ -2433,6 +2433,45 @@ func TestBusyIndicators(t *testing.T) {
 	}
 }
 
+func TestHasBusyIndicator_TruncatedAndSpinner(t *testing.T) {
+	t.Parallel()
+
+	busyLines := []string{
+		"  ⏵⏵ bypass permissions on (shift+tab to cycle) · ⧉ Marketing v4 handoff · es…",
+		"  ⏵⏵ bypass permissions on · ⧉ Foo · esc to in…",
+		"✽ Razzmatazzing… (56s · ↓ 5.9k tokens)",
+		"✻ Running Bash… (3s)",
+	}
+	for _, line := range busyLines {
+		if !hasBusyIndicator(line) {
+			t.Errorf("hasBusyIndicator(%q) = false, want true", line)
+		}
+		if shouldSendEscapeForLines([]string{line}) {
+			t.Errorf("shouldSendEscapeForLines(%q) = true, want false", line)
+		}
+	}
+
+	idleLines := []string{
+		"✻ Cooked for 4s · done 4:35 PM · 1 shell still running",
+		"✻ Baked for 48s · done 4:09 PM",
+		"  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+		"  ⏵⏵ bypass permissions on · 1 shell · ⧉ 053cca9c · ↓ to mana…",
+		"❯ ",
+	}
+	for _, line := range idleLines {
+		if hasBusyIndicator(line) {
+			t.Errorf("hasBusyIndicator(%q) = true, want false", line)
+		}
+	}
+
+	if hasVimInsertIndicator(idleLines) {
+		t.Error("hasVimInsertIndicator(idleLines) = true, want false")
+	}
+	if !hasVimInsertIndicator([]string{"-- INSERT --", "❯ "}) {
+		t.Error("hasVimInsertIndicator with -- INSERT -- = false, want true")
+	}
+}
+
 func TestDefaultReadyPromptPrefix(t *testing.T) {
 	t.Parallel()
 	// Verify the constant is set correctly

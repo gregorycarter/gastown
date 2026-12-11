@@ -1827,6 +1827,15 @@ func (t *Tmux) NudgeSessionWithOpts(session, message string, opts NudgeOpts) err
 		agentType, _ := t.GetEnvironment(session, "GT_AGENT")
 		if agentType == "copilot" {
 			opts.SkipEscape = true
+		} else if t.isClaudeSession(session) {
+			// In Claude Code, Escape aborts any in-flight tool call and injects
+			// "The user doesn't want to proceed with this tool use. STOP what
+			// you are doing and wait for the user". Only send Escape if the
+			// pane explicitly shows vim INSERT mode ("-- INSERT --").
+			lines, err := t.CapturePaneLines(target, 12)
+			if err != nil || !hasVimInsertIndicator(lines) {
+				opts.SkipEscape = true
+			}
 		}
 	}
 	// Snapshot before typing the nudge so the message text itself cannot look
@@ -3379,6 +3388,86 @@ func hasBusyIndicator(line string) bool {
 			return true
 		}
 	}
+	if hasTruncatedEscToInterrupt(trimmed) || hasActiveClaudeSpinner(trimmed) {
+		return true
+	}
+	return false
+}
+
+// hasTruncatedEscToInterrupt detects Claude Code's 80-column truncated busy
+// status bar, e.g. "⏵⏵ bypass permissions on ... · ⧉ Artifact · es…", where
+// "esc to interrupt" is pushed past the pane width and clipped with "…".
+func hasTruncatedEscToInterrupt(trimmed string) bool {
+	if !strings.Contains(trimmed, "⏵⏵") && !strings.Contains(trimmed, "\u23F5\u23F5") {
+		return false
+	}
+	idx := strings.LastIndex(trimmed, "·")
+	if idx < 0 {
+		return false
+	}
+	tail := strings.TrimSpace(trimmed[idx+len("·"):])
+	if !strings.HasSuffix(tail, "…") {
+		return false
+	}
+	prefix := strings.ToLower(strings.TrimSuffix(tail, "…"))
+	return len(prefix) >= 2 && strings.HasPrefix("esc to interrupt", prefix)
+}
+
+// hasActiveClaudeSpinner detects Claude Code's active generation spinner line
+// rendered above the composer box, e.g. "✽ Razzmatazzing… (56s · ↓ 5.9k tokens)".
+// Completed lines render "✻ Cooked for 4s · done 4:35 PM" (no ellipsis, has "· done").
+func hasActiveClaudeSpinner(trimmed string) bool {
+	if strings.Contains(trimmed, "· done") {
+		return false
+	}
+	var first rune
+	var rest string
+	for i, r := range trimmed {
+		if i == 0 {
+			first = r
+		} else {
+			rest = trimmed[i:]
+			break
+		}
+	}
+	switch first {
+	case '·', '✢', '✳', '✶', '✻', '✽':
+	default:
+		return false
+	}
+	if !strings.HasPrefix(rest, " ") {
+		return false
+	}
+	return strings.Contains(rest, "… (") || strings.Contains(rest, "…(")
+}
+
+func hasVimInsertIndicator(lines []string) bool {
+	for _, line := range lines {
+		if strings.Contains(line, "-- INSERT --") {
+			return true
+		}
+	}
+	return false
+}
+
+func processNamesContain(processes, target string) bool {
+	for _, part := range strings.Split(processes, ",") {
+		if strings.TrimSpace(part) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *Tmux) isClaudeSession(session string) bool {
+	if agentName, err := t.GetEnvironment(session, "GT_AGENT"); err == nil && agentName != "" {
+		if preset := config.GetAgentPresetByName(agentName); preset != nil {
+			return preset.Name == config.AgentClaude
+		}
+	}
+	if processes, err := t.GetEnvironment(session, "GT_PROCESS_NAMES"); err == nil {
+		return processNamesContain(processes, "claude")
+	}
 	return false
 }
 
@@ -3414,7 +3503,7 @@ func shouldSendEscapeForLines(lines []string) bool {
 // interrupting an active agent and is harmless for the common (non-vim) case
 // where Enter alone submits.
 func (t *Tmux) shouldSendEscape(target string) bool {
-	lines, err := t.CapturePaneLines(target, 5)
+	lines, err := t.CapturePaneLines(target, 12)
 	if err != nil {
 		return false
 	}
@@ -3429,13 +3518,15 @@ func readyPromptPrefixForSession(t *Tmux, session string) string {
 	}
 	preset := config.GetAgentPresetByName(agentName)
 	if preset == nil {
-		// Custom names (for example codex-isolated) are not in the built-in
-		// registry. Startup already persists the effective runtime process names
-		// for liveness checks; use that unambiguous Codex identity rather than
-		// silently looking for Claude's prompt in a Codex session. Do not infer
-		// a provider from generic or mixed process names.
-		if processes, err := t.GetEnvironment(session, "GT_PROCESS_NAMES"); err == nil && strings.TrimSpace(processes) == "codex" {
-			preset = config.GetAgentPreset(config.AgentCodex)
+		// Custom names (for example codex-isolated or mayor-opus) are not in
+		// the built-in registry. Use GT_PROCESS_NAMES when unambiguous.
+		if processes, err := t.GetEnvironment(session, "GT_PROCESS_NAMES"); err == nil {
+			trimmed := strings.TrimSpace(processes)
+			if trimmed == "codex" {
+				preset = config.GetAgentPreset(config.AgentCodex)
+			} else if processNamesContain(trimmed, "claude") {
+				preset = config.GetAgentPreset(config.AgentClaude)
+			}
 		}
 	}
 	if preset == nil || preset.ReadyPromptPrefix == "" {
@@ -3504,7 +3595,7 @@ func (t *Tmux) WaitForIdle(session string, timeout time.Duration) error {
 
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		lines, err := t.CapturePaneLines(session, 5)
+		lines, err := t.CapturePaneLines(session, 12)
 		if err != nil {
 			// Distinguish terminal errors from transient ones.
 			// Session not found or no server means the session is gone —
@@ -3593,7 +3684,7 @@ func (t *Tmux) IsAtPrompt(session string, rc *config.RuntimeConfig) bool {
 // pane starting with ⏵⏵). When the agent is actively working, the status
 // bar contains "esc to interrupt". When idle, it does not.
 func (t *Tmux) IsIdle(session string) bool {
-	lines, err := t.CapturePaneLines(session, 5)
+	lines, err := t.CapturePaneLines(session, 12)
 	if err != nil {
 		return false
 	}

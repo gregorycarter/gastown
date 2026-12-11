@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -73,16 +74,16 @@ func runNudgePoller(cmd *cobra.Command, args []string) error {
 	// Resolve nudge options once at startup: if the target agent uses Escape
 	// as cancel (e.g., Gemini CLI), skip the Escape keystroke during delivery
 	// to avoid canceling in-flight generation. (GH#gt-wasn)
-	nudgeOpts := tmux.NudgeOpts{}
-	agentName := ""
+	// Also resolve custom aliases (e.g. mayor-opus, codex-isolated) via
+	// GT_PROCESS_NAMES so prompt-based idle gating is never bypassed.
+	nudgeOpts := tmux.NudgeOpts{TownRoot: townRoot}
+	agentName, _ := t.GetEnvironment(sessionName, "GT_AGENT")
+	processNames, _ := t.GetEnvironment(sessionName, "GT_PROCESS_NAMES")
 	hasPromptDetection := false
-	if name, err := t.GetEnvironment(sessionName, "GT_AGENT"); err == nil && name != "" {
-		agentName = name
-		if preset := config.GetAgentPresetByName(agentName); preset != nil {
-			hasPromptDetection = preset.ReadyPromptPrefix != ""
-			if preset.EscapeCancelsRequest {
-				nudgeOpts.SkipEscape = true
-			}
+	if preset := resolvePollerAgentPreset(agentName, processNames); preset != nil {
+		hasPromptDetection = preset.ReadyPromptPrefix != ""
+		if preset.EscapeCancelsRequest || preset.Name == config.AgentClaude {
+			nudgeOpts.SkipEscape = true
 		}
 	}
 
@@ -138,4 +139,22 @@ func runNudgePoller(cmd *cobra.Command, args []string) error {
 
 func shouldSkipDrainUntilIdle(hasPromptDetection bool, waitErr error) bool {
 	return hasPromptDetection && waitErr != nil
+}
+
+func resolvePollerAgentPreset(agentName, processNames string) *config.AgentPresetInfo {
+	if agentName != "" {
+		if preset := config.GetAgentPresetByName(agentName); preset != nil {
+			return preset
+		}
+	}
+	trimmed := strings.TrimSpace(processNames)
+	if trimmed == "codex" {
+		return config.GetAgentPreset(config.AgentCodex)
+	}
+	for _, part := range strings.Split(trimmed, ",") {
+		if strings.TrimSpace(part) == "claude" {
+			return config.GetAgentPreset(config.AgentClaude)
+		}
+	}
+	return nil
 }

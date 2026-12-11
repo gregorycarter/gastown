@@ -3,6 +3,8 @@ package cmd
 import (
 	"errors"
 	"testing"
+
+	"github.com/steveyegge/gastown/internal/config"
 )
 
 func TestShouldSkipDrainUntilIdle(t *testing.T) {
@@ -26,5 +28,19 @@ func TestShouldSkipDrainUntilIdle(t *testing.T) {
 				t.Errorf("shouldSkipDrainUntilIdle(%v, %v) = %v, want %v", tt.hasPromptDetection, tt.waitErr, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestResolvePollerAgentPreset(t *testing.T) {
+	t.Parallel()
+
+	if p := resolvePollerAgentPreset("mayor-opus", "node,claude"); p == nil || p.Name != config.AgentClaude || p.ReadyPromptPrefix == "" {
+		t.Fatalf("resolvePollerAgentPreset(mayor-opus, node,claude) = %+v, want Claude preset with ReadyPromptPrefix", p)
+	}
+	if p := resolvePollerAgentPreset("codex-isolated", "codex"); p == nil || p.Name != config.AgentCodex {
+		t.Fatalf("resolvePollerAgentPreset(codex-isolated, codex) = %+v, want Codex preset", p)
+	}
+	if p := resolvePollerAgentPreset("unknown-custom", "python"); p != nil {
+		t.Fatalf("resolvePollerAgentPreset(unknown-custom, python) = %+v, want nil", p)
 	}
 }
