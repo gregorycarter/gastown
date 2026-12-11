@@ -383,11 +383,33 @@ func forceCloseDescendants(b *beads.Beads, parentID string) (int, error) {
 
 func closeDescendantsImpl(b *beads.Beads, parentID string) (int, error) {
 	children, err := b.List(beads.ListOptions{
-		Parent: parentID,
-		Status: "all",
+		Parent:   parentID,
+		Status:   "all",
+		Priority: -1,
 	})
 	if err != nil {
 		return 0, fmt.Errorf("listing children of %s: %w", parentID, err)
+	}
+
+	// beads v0.59+ stores ephemeral step wisps in the wisps table, which plain
+	// `bd list` does not search unless Ephemeral=true (`bd query ephemeral=true`).
+	ephemeralChildren, ephErr := b.List(beads.ListOptions{
+		Parent:    parentID,
+		Status:    "all",
+		Priority:  -1,
+		Ephemeral: true,
+	})
+	if ephErr == nil && len(ephemeralChildren) > 0 {
+		seen := make(map[string]bool, len(children)+len(ephemeralChildren))
+		for _, c := range children {
+			seen[c.ID] = true
+		}
+		for _, c := range ephemeralChildren {
+			if !seen[c.ID] {
+				seen[c.ID] = true
+				children = append(children, c)
+			}
+		}
 	}
 
 	if len(children) == 0 {

@@ -276,3 +276,72 @@ func TestActiveMRListedLiveKeepsTheHold(t *testing.T) {
 		t.Fatalf("rust released although its active_mr is listed live: %+v", got)
 	}
 }
+
+func TestActiveMRClosedSupersededReleasesCleanPolecat(t *testing.T) {
+	closedMR := &beads.Issue{
+		ID:          "kasb-wisp-xy6d9e",
+		Status:      "closed",
+		Description: "branch: polecat/railroad/kasb-7b7es.2.2+abc\nsource_issue: kasb-7b7es.2.2\nworker: railroad\n",
+	}
+	openUnassigned := &beads.Issue{ID: "kasb-7b7es.2.2", Status: "open"}
+	reader := listingReader{
+		fakeActiveMRReader{issues: map[string]*beads.Issue{
+			closedMR.ID:       closedMR,
+			openUnassigned.ID: openUnassigned,
+		}},
+		fakeSourceMRs{},
+	}
+
+	// Closed MR + unassigned open source + clean pushed git -> releases immediately (no 1h delay).
+	in := ActiveMRInput{
+		ActiveMR:        closedMR.ID,
+		SourceIssueHint: openUnassigned.ID,
+		RequireGitSafe:  true,
+		GitSafe:         true,
+		CompletionTime:  movedOnNow.Add(-5 * time.Minute).Format(time.RFC3339),
+		Now:             movedOnNow,
+		Polecat:         "railroad",
+		Assignee:        "kasb_core/polecats/railroad",
+		Branch:          "polecat/railroad/kasb-7b7es.2.2+abc",
+	}
+	if got := AssessActiveMR(reader, in); got.Pending || !got.MissingReleased {
+		t.Fatalf("closed superseded MR with clean git and unassigned source must release: %+v", got)
+	}
+
+	// Dirty/unpushed worktree must stay blocked.
+	dirty := in
+	dirty.GitSafe = false
+	if got := AssessActiveMR(reader, dirty); !got.Pending {
+		t.Fatalf("closed MR with unsafe git must stay pending: %+v", got)
+	}
+
+	// Source still assigned to this polecat must stay blocked.
+	assignedReader := listingReader{
+		fakeActiveMRReader{issues: map[string]*beads.Issue{
+			closedMR.ID: closedMR,
+			openUnassigned.ID: {
+				ID:       openUnassigned.ID,
+				Status:   "in_progress",
+				Assignee: "kasb_core/polecats/railroad",
+			},
+		}},
+		fakeSourceMRs{},
+	}
+	if got := AssessActiveMR(assignedReader, in); !got.Pending {
+		t.Fatalf("closed MR while source still assigned to this polecat must stay pending: %+v", got)
+	}
+
+	// activeMRRemovalBlockerForPolecat passes identity + gitSafe through.
+	fields := &beads.AgentFields{
+		ActiveMR:        closedMR.ID,
+		LastSourceIssue: openUnassigned.ID,
+		CompletionTime:  in.CompletionTime,
+		Branch:          in.Branch,
+	}
+	if blocker := activeMRRemovalBlockerForPolecat(reader, nil, fields, 0, "railroad", "kasb_core/polecats/railroad", in.Branch, true); blocker != "" {
+		t.Fatalf("expected removal blocker cleared for clean closed MR, got %q", blocker)
+	}
+	if blocker := activeMRRemovalBlockerForPolecat(reader, nil, fields, 0, "railroad", "kasb_core/polecats/railroad", in.Branch, false); blocker == "" {
+		t.Fatalf("expected removal blocker kept when git is unsafe")
+	}
+}

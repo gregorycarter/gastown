@@ -1378,7 +1378,8 @@ func (m *Manager) removeWithOptionsLocked(name string, force, nuclear, selfNuke,
 
 // ActiveMRRemovalBlocker returns the pending active-MR reason that should block
 // non-force polecat removal. It reads agent metadata from the town agent-bead
-// store, then classifies the MR/source through the normal rig beads reader.
+// store, verifies git safety on the polecat worktree, and classifies the
+// MR/source through the shared AssessActiveMR path with full polecat identity.
 func (m *Manager) ActiveMRRemovalBlocker(name string) (string, string) {
 	agentID := m.agentBeadID(name)
 	_, fields, err := m.agentBeads().GetAgentBead(agentID)
@@ -1392,7 +1393,42 @@ func (m *Manager) ActiveMRRemovalBlocker(name string) (string, string) {
 	if activeMR == "" {
 		return "", ""
 	}
-	return activeMR, activeMRRemovalBlockerWithTown(m.beads, m.agentBeads(), fields, m.phantomMRAge())
+	branch := strings.TrimSpace(fields.Branch)
+	gitSafe := false
+	clonePath := m.clonePath(name)
+	if _, statErr := os.Stat(clonePath); statErr == nil && git.EnsureOwnWorktree(clonePath) == nil {
+		g := git.NewGit(clonePath)
+		if branch == "" {
+			if cur, bErr := g.CurrentBranch(); bErr == nil {
+				branch = strings.TrimSpace(cur)
+			}
+		}
+		if status, sErr := g.CheckUncommittedWork(); sErr == nil {
+			dirty := !status.CleanExcludingRuntime()
+			unpushed := status.UnpushedCommits
+			if branch != "" {
+				targetRefs, refLookupFailed := m.reuseTargetRefs(fields, branch, nil)
+				if refLookupFailed {
+					unpushed = 1 // fail closed on lookup error
+				} else if preservation, pErr := g.BranchPreservationStatus(branch, "origin", targetRefs); pErr == nil {
+					unpushed = preservation.UnpreservedPatchCount
+				} else {
+					unpushed = 1 // fail closed on preservation check error
+				}
+			}
+			gitSafe = !dirty && status.StashCount == 0 && unpushed == 0
+		}
+	}
+	return activeMR, activeMRRemovalBlockerForPolecat(
+		m.beads,
+		m.agentBeads(),
+		fields,
+		m.phantomMRAge(),
+		name,
+		m.assigneeID(name),
+		branch,
+		gitSafe,
+	)
 }
 
 // phantomMRAge returns the age after which an active_mr that resolves in no
@@ -1419,6 +1455,10 @@ func activeMRRemovalBlocker(reader IssueReader, fields *beads.AgentFields) strin
 }
 
 func activeMRRemovalBlockerWithTown(reader, townReader IssueReader, fields *beads.AgentFields, phantomAge time.Duration) string {
+	return activeMRRemovalBlockerForPolecat(reader, townReader, fields, phantomAge, "", "", "", false)
+}
+
+func activeMRRemovalBlockerForPolecat(reader, townReader IssueReader, fields *beads.AgentFields, phantomAge time.Duration, polecatName, assignee, branch string, gitSafe bool) string {
 	if fields == nil || strings.TrimSpace(fields.ActiveMR) == "" {
 		return ""
 	}
@@ -1426,13 +1466,22 @@ func activeMRRemovalBlockerWithTown(reader, townReader IssueReader, fields *bead
 	if sourceHint == "" {
 		sourceHint = strings.TrimSpace(fields.HookBead)
 	}
-	assessment := AssessActiveMR(reader, ActiveMRInput{
+	in := ActiveMRInput{
 		ActiveMR:            fields.ActiveMR,
 		SourceIssueHint:     sourceHint,
 		TownReader:          townReader,
 		CompletionTime:      fields.CompletionTime,
 		PhantomReleaseAfter: phantomAge,
-	})
+		Polecat:             polecatName,
+		Assignee:            assignee,
+		Branch:              branch,
+		HookBead:            hookBeadForActiveMR(fields),
+	}
+	if polecatName != "" || assignee != "" || branch != "" {
+		in.RequireGitSafe = true
+		in.GitSafe = gitSafe
+	}
+	assessment := AssessActiveMR(reader, in)
 	if !assessment.Pending {
 		return ""
 	}

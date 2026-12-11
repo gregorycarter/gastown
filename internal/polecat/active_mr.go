@@ -203,11 +203,11 @@ func assessStaleActiveMR(reader IssueReader, in ActiveMRInput, result ActiveMRAs
 		} else if why != "" {
 			result.Reason += " " + why
 		}
-		if ok, why := abandonedMissingActiveMR(reader, in, sourceIssue, mrStatus, definitive); ok {
+		if ok, why := abandonedStaleActiveMR(reader, in, sourceIssue, mrStatus, definitive); ok {
 			result.Pending = false
 			result.Reason = ""
 			result.MissingReleased = true
-			in.logf("polecat: releasing active_mr=%s — definitively missing, %s", result.ActiveMR, why)
+			in.logf("polecat: releasing active_mr=%s (status=%s) — %s", result.ActiveMR, mrStatus, why)
 			return result
 		} else if why != "" {
 			result.Reason += " " + why
@@ -462,20 +462,33 @@ func reassignedSourceMR(reader IssueReader, in ActiveMRInput, sourceIssue, mrSta
 	return others[0], fmt.Sprintf("live MR %s of another worker", others[0])
 }
 
-// abandonedMissingActiveMR reports whether a definitively missing active_mr
-// is debris although the source is open (hq-plvxni, rust on kasb-6d2qm.1):
-// older than MissingActiveMRAge, the source neither hooked nor assigned to
-// this polecat, no live MR of this polecat for it, and the branch pushed with
-// a clean worktree. Any lookup error is false.
-func abandonedMissingActiveMR(reader IssueReader, in ActiveMRInput, sourceIssue, mrStatus string, definitive bool) (bool, string) {
-	if mrStatus != "missing" || !definitive || sourceIssue == "" || !in.identityKnown() {
+// abandonedStaleActiveMR reports whether a definitively missing or explicitly
+// terminal (closed/tombstone/merged) active_mr is debris although the source is
+// still open (hq-plvxni, kasb 2026-12-11):
+//   - if missing: must be definitive (beads.ErrNotFound) and older than MissingActiveMRAge;
+//   - if terminal (e.g., closed as superseded/rejected): no age delay required;
+//   - in both cases: source is neither hooked nor assigned to this polecat,
+//     this polecat holds no live MR for the source, and git is pushed & clean.
+// Any lookup error returns false (fail closed).
+func abandonedStaleActiveMR(reader IssueReader, in ActiveMRInput, sourceIssue, mrStatus string, definitive bool) (bool, string) {
+	if sourceIssue == "" || !in.identityKnown() {
+		return false, ""
+	}
+	isMissing := mrStatus == "missing"
+	isTerminal := !isMissing && beads.IssueStatus(mrStatus).IsTerminal()
+	if !isMissing && !isTerminal {
+		return false, ""
+	}
+	if isMissing && !definitive {
 		return false, ""
 	}
 	if !in.RequireGitSafe || !in.GitSafe {
 		return false, ""
 	}
-	if ok, why := missingOldEnough(in); !ok {
-		return false, why
+	if isMissing {
+		if ok, why := missingOldEnough(in); !ok {
+			return false, why
+		}
 	}
 	if strings.TrimSpace(in.HookBead) == sourceIssue {
 		return false, "source_hooked=this_polecat"
