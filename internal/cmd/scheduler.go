@@ -26,6 +26,7 @@ var (
 	schedulerRunDryRun       bool
 	schedulerRunCleanupOnly  bool
 	schedulerRunRecoveryOnly bool
+	schedulerRunAdmitLabels  []string
 )
 
 var schedulerCmd = &cobra.Command{
@@ -122,6 +123,7 @@ func init() {
 	schedulerRunCmd.Flags().BoolVar(&schedulerRunDryRun, "dry-run", false, "Preview what would dispatch")
 	schedulerRunCmd.Flags().BoolVar(&schedulerRunCleanupOnly, "cleanup-only", false, "Run queue hygiene (stale contexts, reservation TTL, orphaned wisps) without dispatching")
 	schedulerRunCmd.Flags().BoolVar(&schedulerRunRecoveryOnly, "recovery-only", false, "Dispatch only same-worker recovery contexts (MR/dependency resume); used by the daemon under host pressure")
+	schedulerRunCmd.Flags().StringSliceVar(&schedulerRunAdmitLabels, "admit-labels", nil, "Additional work-bead labels to admit during --recovery-only (used by the daemon under CPU-only pressure for lightweight work such as marketing/docs)")
 
 	// Feed flags
 	schedulerFeedCmd.Flags().IntVar(&schedulerFeedFloor, "floor", 0, "Override scheduler.queue_floor for this run")
@@ -452,7 +454,7 @@ func runSchedulerRun(cmd *cobra.Command, args []string) error {
 	}
 
 	if schedulerRunRecoveryOnly {
-		_, err = dispatchScheduledWorkFiltered(townRoot, detectActor(), schedulerRunBatch, schedulerRunDryRun, recoveryOnlyFilter)
+		_, err = dispatchScheduledWorkRecovery(townRoot, detectActor(), schedulerRunBatch, schedulerRunDryRun, schedulerRunAdmitLabels)
 		return err
 	}
 	_, err = dispatchScheduledWork(townRoot, detectActor(), schedulerRunBatch, schedulerRunDryRun)

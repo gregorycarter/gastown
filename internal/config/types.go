@@ -408,6 +408,12 @@ type DaemonThresholds struct {
 	// refusing to start any.
 	PressureMinWorkingPolecats *int `json:"pressure_min_working_polecats,omitempty"`
 
+	// PressureCPUAdmitLabels lists work-bead labels (matched case-insensitively)
+	// that are still admitted during CPU-only pressure deferral (e.g. lightweight
+	// marketing or documentation work that skips heavy backend/E2E preflight).
+	// Memory pressure and the session cap still gate these beads.
+	PressureCPUAdmitLabels []string `json:"pressure_cpu_admit_labels,omitempty"`
+
 	// PatrolHandoffRSSMB is the agent-process RSS (in MB) below which a patrol
 	// role's `gt handoff` is treated as unnecessary and skipped (default 1024).
 	// Patrol formulas mandate a handoff every cycle; this guard makes the

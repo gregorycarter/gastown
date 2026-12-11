@@ -18,6 +18,11 @@ type PressureResult struct {
 	// Reason describes why spawning was blocked (empty if OK).
 	Reason string
 
+	// CPUOnly is true when OK is false solely because of CPU pressure (memory
+	// and session-count tiers are healthy). Lightweight beads configured via
+	// pressure_cpu_admit_labels may still dispatch when CPUOnly is true.
+	CPUOnly bool
+
 	// LoadAvg5 is the 5-minute load average at check time. Load-5 is used in
 	// preference to load-1 because a CI train's 20-minute burst otherwise
 	// toggles the gate several times per train.
@@ -73,6 +78,60 @@ func cpuPressureDeferred(wasDeferred bool, loadPerCore, threshold, exitRatio flo
 //
 // Called only from the heartbeat goroutine, so the hysteresis flag needs no
 // synchronisation.
+// evaluatePressure applies the three pressure tiers (CPU, memory, session cap)
+// so that CPU-only pressure sets result.CPUOnly = true, whereas memory or
+// session-cap deferral always clears result.CPUOnly (blocking even lightweight
+// new spawns). Returns the PressureResult and the updated CPU hysteresis state.
+func evaluatePressure(
+	wasCPUDeferred bool,
+	cpuThreshold, exitRatio, load5 float64,
+	numCPU int,
+	memThreshold, memAvailableGB float64,
+	maxSessions, activeSessions int,
+) (PressureResult, bool) {
+	result := PressureResult{
+		OK:             true,
+		LoadAvg5:       load5,
+		MemAvailableGB: memAvailableGB,
+		ActiveSessions: activeSessions,
+	}
+
+	nextCPUDeferred := wasCPUDeferred
+	var cpuReason string
+	if cpuThreshold > 0 && numCPU > 0 {
+		loadPerCore := load5 / float64(numCPU)
+		nextCPUDeferred = cpuPressureDeferred(wasCPUDeferred, loadPerCore, cpuThreshold, exitRatio)
+		if nextCPUDeferred {
+			result.OK = false
+			cpuReason = fmt.Sprintf("cpu pressure: load5/core %.2f vs threshold %.2f (exit %.2f, load5=%.1f, cores=%d)",
+				loadPerCore, cpuThreshold, cpuThreshold*exitRatio, load5, numCPU)
+		}
+	}
+
+	if memThreshold > 0 && memAvailableGB > 0 && memAvailableGB < memThreshold {
+		result.OK = false
+		result.CPUOnly = false
+		result.Reason = fmt.Sprintf("memory pressure: %.1fGB available, minimum %.1fGB", memAvailableGB, memThreshold)
+		return result, nextCPUDeferred
+	}
+
+	if maxSessions > 0 && activeSessions >= maxSessions {
+		result.OK = false
+		result.CPUOnly = false
+		result.Reason = fmt.Sprintf("session cap: %d active sessions, max %d", activeSessions, maxSessions)
+		return result, nextCPUDeferred
+	}
+
+	if cpuReason != "" {
+		result.OK = false
+		result.CPUOnly = true
+		result.Reason = cpuReason
+		return result, nextCPUDeferred
+	}
+
+	return result, nextCPUDeferred
+}
+
 func (d *Daemon) checkPressure(kind string) PressureResult {
 	cfg := d.loadOperationalConfig().GetDaemonConfig()
 
@@ -89,44 +148,33 @@ func (d *Daemon) checkPressure(kind string) PressureResult {
 		return PressureResult{OK: true}
 	}
 
-	var result PressureResult
-	result.OK = true
-
-	// Tier 1: CPU pressure (load average per core, with hysteresis)
+	var load5 float64
 	if cpuThreshold > 0 {
-		result.LoadAvg5 = loadAverage5()
-		numCPU := float64(runtime.NumCPU())
-		loadPerCore := result.LoadAvg5 / numCPU
-		exitRatio := cfg.PressureCPUExitRatioV()
-		d.pressureCPUDeferred = cpuPressureDeferred(d.pressureCPUDeferred, loadPerCore, cpuThreshold, exitRatio)
-		if d.pressureCPUDeferred {
-			result.OK = false
-			result.Reason = fmt.Sprintf("cpu pressure: load5/core %.2f vs threshold %.2f (exit %.2f, load5=%.1f, cores=%d)",
-				loadPerCore, cpuThreshold, cpuThreshold*exitRatio, result.LoadAvg5, int(numCPU))
-			return result
-		}
+		load5 = loadAverage5()
 	}
-
-	// Tier 1: Memory pressure
+	var memGB float64
 	if memThreshold > 0 {
-		result.MemAvailableGB = availableMemoryGB()
-		if result.MemAvailableGB > 0 && result.MemAvailableGB < memThreshold {
-			result.OK = false
-			result.Reason = fmt.Sprintf("memory pressure: %.1fGB available, minimum %.1fGB", result.MemAvailableGB, memThreshold)
-			return result
-		}
+		memGB = availableMemoryGB()
 	}
-
-	// Tier 2: Session concurrency cap
+	var activeSessions int
 	if maxSessions > 0 {
-		result.ActiveSessions = d.countAgentSessions()
-		if result.ActiveSessions >= maxSessions {
-			result.OK = false
-			result.Reason = fmt.Sprintf("session cap: %d active sessions, max %d", result.ActiveSessions, maxSessions)
-			return result
-		}
+		activeSessions = d.countAgentSessions()
 	}
 
+	result, nextCPUDeferred := evaluatePressure(
+		d.pressureCPUDeferred,
+		cpuThreshold,
+		cfg.PressureCPUExitRatioV(),
+		load5,
+		runtime.NumCPU(),
+		memThreshold,
+		memGB,
+		maxSessions,
+		activeSessions,
+	)
+	if cpuThreshold > 0 {
+		d.pressureCPUDeferred = nextCPUDeferred
+	}
 	return result
 }
 

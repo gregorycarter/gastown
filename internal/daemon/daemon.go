@@ -1041,22 +1041,33 @@ func (d *Daemon) heartbeat(state *State) {
 		// Minimum-working guarantee: a host under load that has stopped
 		// producing work cannot recover by refusing to start any. Dispatch
 		// anyway while fewer than pressure_min_working_polecats sessions live.
-		minWorking := d.loadOperationalConfig().GetDaemonConfig().PressureMinWorkingPolecatsV()
+		daemonCfg := d.loadOperationalConfig().GetDaemonConfig()
+		minWorking := daemonCfg.PressureMinWorkingPolecatsV()
 		working, counted, source := d.polecatFloorCount()
 		if pressureFloorAllowsDispatch(minWorking, working, counted) {
 			d.logger.Printf("Dispatching polecat work despite pressure (%s): %d %s < minimum %d",
 				p.Reason, working, source, minWorking)
 			d.dispatchQueuedWork()
 		} else {
-			d.logger.Printf("Deferring polecat dispatch: %s", p.Reason)
+			var admitLabels []string
+			if p.CPUOnly {
+				admitLabels = daemonCfg.PressureCPUAdmitLabelsV()
+			}
+			if len(admitLabels) > 0 {
+				d.logger.Printf("Deferring heavy polecat dispatch (%s); admitting recovery + cpu-exempt labels %v",
+					p.Reason, admitLabels)
+			} else {
+				d.logger.Printf("Deferring polecat dispatch: %s", p.Reason)
+			}
 			// Queue hygiene is not dispatch: skipping the scheduler entirely
 			// also freezes stale-context cleanup and reservation-TTL expiry,
 			// so a saturated host accumulates queue debris it cannot clear.
 			d.dispatchQueuedWorkCleanupOnly()
 			// Same-worker recovery (needs-rebase MR / dependency resume) drains
 			// the merge queue rather than adding work, so it is still admitted
-			// under pressure; new work stays deferred.
-			d.dispatchQueuedRecoveryOnly()
+			// under pressure; under CPU-only pressure, configured lightweight
+			// labels (e.g. marketing/docs) are also admitted.
+			d.dispatchQueuedRecoveryOnly(admitLabels)
 		}
 	} else {
 		d.dispatchQueuedWork()
@@ -3428,15 +3439,20 @@ func (d *Daemon) schedulerDispatchEnv(deadline time.Time) []string {
 	)
 }
 
-// dispatchQueuedRecoveryOnly dispatches only same-worker recovery contexts.
-// Used when pressure defers new polecat work. An older gt without the flag is
-// logged and ignored.
-func (d *Daemon) dispatchQueuedRecoveryOnly() {
+// dispatchQueuedRecoveryOnly dispatches same-worker recovery contexts and,
+// when admitLabels is non-empty (CPU-only pressure), lightweight work matching
+// those labels. Used when pressure defers heavy polecat work. An older gt
+// without the flag is logged and ignored.
+func (d *Daemon) dispatchQueuedRecoveryOnly(admitLabels []string) {
 	budget := schedulerDispatchTickBudget
 	deadline := time.Now().Add(budget - schedulerDispatchDeadlineMargin)
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "gt", "scheduler", "run", "--recovery-only")
+	args := []string{"scheduler", "run", "--recovery-only"}
+	if len(admitLabels) > 0 {
+		args = append(args, "--admit-labels", strings.Join(admitLabels, ","))
+	}
+	cmd := exec.CommandContext(ctx, "gt", args...)
 	setSysProcAttr(cmd)
 	cmd.Dir = d.config.TownRoot
 	cmd.Env = d.schedulerDispatchEnv(deadline)

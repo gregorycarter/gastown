@@ -93,3 +93,29 @@ func TestCPUExemptKinds(t *testing.T) {
 		t.Error("polecats and dogs must remain CPU-gated")
 	}
 }
+
+func TestEvaluatePressureCPUOnlyVsMemoryAndSessionCap(t *testing.T) {
+	// CPU high, memory and sessions healthy -> CPUOnly=true (marketing/docs admitted)
+	res, deferred := evaluatePressure(false, 3.0, 0.8, 40.0, 10, 8.0, 32.0, 18, 10)
+	if res.OK || !res.CPUOnly || !deferred {
+		t.Fatalf("CPU-only case: got OK=%v CPUOnly=%v deferred=%v, want false/true/true", res.OK, res.CPUOnly, deferred)
+	}
+
+	// CPU high AND memory low -> CPUOnly=false (all new work deferred)
+	res, deferred = evaluatePressure(false, 3.0, 0.8, 40.0, 10, 8.0, 4.0, 18, 10)
+	if res.OK || res.CPUOnly || !deferred {
+		t.Fatalf("CPU+mem case: got OK=%v CPUOnly=%v deferred=%v, want false/false/true", res.OK, res.CPUOnly, deferred)
+	}
+
+	// CPU high AND session cap hit -> CPUOnly=false (all new work deferred)
+	res, deferred = evaluatePressure(false, 3.0, 0.8, 40.0, 10, 8.0, 32.0, 18, 18)
+	if res.OK || res.CPUOnly || !deferred {
+		t.Fatalf("CPU+sessions case: got OK=%v CPUOnly=%v deferred=%v, want false/false/true", res.OK, res.CPUOnly, deferred)
+	}
+
+	// All healthy -> OK=true, CPUOnly=false
+	res, deferred = evaluatePressure(true, 3.0, 0.8, 10.0, 10, 8.0, 32.0, 18, 10)
+	if !res.OK || res.CPUOnly || deferred {
+		t.Fatalf("healthy case: got OK=%v CPUOnly=%v deferred=%v, want true/false/false", res.OK, res.CPUOnly, deferred)
+	}
+}

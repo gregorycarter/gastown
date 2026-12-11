@@ -397,6 +397,41 @@ func recoveryOnlyFilter(b capacity.PendingBead) bool {
 // pressureAdmitLabel marks new work that host pressure must not defer.
 const pressureAdmitLabel = "landing-unblock"
 
+// normalizeAdmitLabels trims whitespace and drops empty entries.
+func normalizeAdmitLabels(labels []string) []string {
+	var out []string
+	for _, raw := range labels {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+// recoveryOrLabelsFilter keeps same-worker recovery contexts, landing-unblock
+// work, and (when admitLabels is non-empty) lightweight work matching any
+// configured CPU-pressure-exempt label (matched case-insensitively).
+func recoveryOrLabelsFilter(admitLabels []string) func(capacity.PendingBead) bool {
+	admit := normalizeAdmitLabels(admitLabels)
+	if len(admit) == 0 {
+		return recoveryOnlyFilter
+	}
+	return func(b capacity.PendingBead) bool {
+		if recoveryOnlyFilter(b) {
+			return true
+		}
+		_, matched := hasAnyLabel(b.Labels, admit)
+		return matched
+	}
+}
+
+// dispatchScheduledWorkRecovery runs a pressure-gated dispatch pass admitting
+// recovery contexts, landing-unblock beads, and any extra CPU-exempt labels.
+func dispatchScheduledWorkRecovery(townRoot, actor string, batchOverride int, dryRun bool, admitLabels []string) (int, error) {
+	admit := normalizeAdmitLabels(admitLabels)
+	return dispatchScheduledWorkFilteredWithFeed(townRoot, actor, batchOverride, dryRun, recoveryOrLabelsFilter(admit), admit)
+}
+
 // filterDispatchPlan keeps only beads that keep returns true for, refilling the
 // planned slots from the backfill so a matching bead deeper in the queue still
 // dispatches. Planned beads that were dropped count as skipped.
@@ -424,6 +459,10 @@ func filterDispatchPlan(plan *capacity.DispatchPlan, keep func(capacity.PendingB
 }
 
 func dispatchScheduledWorkFiltered(townRoot, actor string, batchOverride int, dryRun bool, keep func(capacity.PendingBead) bool) (int, error) {
+	return dispatchScheduledWorkFilteredWithFeed(townRoot, actor, batchOverride, dryRun, keep, nil)
+}
+
+func dispatchScheduledWorkFilteredWithFeed(townRoot, actor string, batchOverride int, dryRun bool, keep func(capacity.PendingBead) bool, feedAllowLabels []string) (int, error) {
 	if dryRun {
 		dispatchPlan, err := buildSchedulerDispatchPlan(townRoot, batchOverride, false)
 		if err != nil {
@@ -474,7 +513,10 @@ func dispatchScheduledWorkFiltered(townRoot, actor string, batchOverride int, dr
 	}
 
 	return withPassCaches(func() (int, error) {
-		return dispatchQueuedPlanFn(townRoot, actor, batchOverride, keep)
+		if len(feedAllowLabels) == 0 {
+			return dispatchQueuedPlanFn(townRoot, actor, batchOverride, keep)
+		}
+		return dispatchQueuedPlanWithFeed(townRoot, actor, batchOverride, keep, feedAllowLabels)
 	})
 }
 
@@ -496,14 +538,25 @@ func withPassCaches(fn func() (int, error)) (int, error) {
 // (hq-do0x4b) can be asserted in a unit test through dispatchQueuedPlanFn,
 // without the body reaching bd/git/tmux.
 func dispatchQueuedPlan(townRoot, actor string, batchOverride int, keep func(capacity.PendingBead) bool) (int, error) {
+	return dispatchQueuedPlanWithFeed(townRoot, actor, batchOverride, keep, nil)
+}
+
+func dispatchQueuedPlanWithFeed(townRoot, actor string, batchOverride int, keep func(capacity.PendingBead) bool, feedAllowLabels []string) (int, error) {
 	// Supply step: top the queue up from `bd ready` before planning, so
-	// (skipped for a recovery-only pass: pressure defers new work, and feeding
-	// would only add Dolt load)
 	// dispatch never waits for a Mayor session to hand-pick work. No-op
 	// unless scheduler.queue_floor > 0. Failure here is non-fatal — a
 	// dispatch of what is already queued beats no dispatch at all.
-	if keep != nil {
+	//
+	// Under pure recovery-only pressure (keep != nil, no feedAllowLabels),
+	// feeding is skipped so heavy new work stays out of the queue. Under
+	// CPU-only pressure with feedAllowLabels (e.g. marketing/docs), feed ONLY
+	// ready beads carrying one of those lightweight labels.
+	if keep != nil && len(feedAllowLabels) == 0 {
 		// recovery-only: no feed
+	} else if keep != nil {
+		if _, feedErr := autoFeedSchedulerWithAllowLabels(townRoot, 0, false, feedAllowLabels); feedErr != nil {
+			fmt.Fprintf(os.Stderr, "%s scheduler scoped auto-feed failed: %v\n", style.Warning.Render("⚠"), feedErr)
+		}
 	} else if _, feedErr := autoFeedScheduler(townRoot, 0, false); feedErr != nil {
 		fmt.Fprintf(os.Stderr, "%s scheduler auto-feed failed: %v\n", style.Warning.Render("⚠"), feedErr)
 	}

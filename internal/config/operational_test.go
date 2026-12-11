@@ -477,7 +477,8 @@ func TestPressureThresholds_JSON(t *testing.T) {
 		"daemon": {
 			"pressure_cpu_threshold": 0.7,
 			"pressure_mem_threshold_gb": 4.0,
-			"pressure_max_sessions": 8
+			"pressure_max_sessions": 8,
+			"pressure_cpu_admit_labels": [" marketing ", "", "docs"]
 		}
 	}`
 
@@ -504,5 +505,13 @@ func TestPressureThresholds_JSON(t *testing.T) {
 	}
 	if raw.Daemon.PressureMaxSessionsV() != 8 {
 		t.Errorf("JSON max sessions: got %v, want 8", raw.Daemon.PressureMaxSessionsV())
+	}
+	gotLabels := raw.Daemon.PressureCPUAdmitLabelsV()
+	if len(gotLabels) != 2 || gotLabels[0] != "marketing" || gotLabels[1] != "docs" {
+		t.Errorf("JSON CPU admit labels: got %v, want [marketing docs]", gotLabels)
+	}
+	var empty *DaemonThresholds
+	if empty.PressureCPUAdmitLabelsV() != nil {
+		t.Errorf("nil DaemonThresholds should return nil admit labels, got %v", empty.PressureCPUAdmitLabelsV())
 	}
 }

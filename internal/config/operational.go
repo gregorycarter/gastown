@@ -2,6 +2,7 @@ package config
 
 import (
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -486,6 +487,24 @@ func (d *DaemonThresholds) PressureMinWorkingPolecatsV() int {
 		return *d.PressureMinWorkingPolecats
 	}
 	return DefaultPressureMinWorkingPolecats
+}
+
+// PressureCPUAdmitLabelsV returns the normalized list of work-bead labels that
+// remain dispatchable under CPU-only pressure (nil when unset).
+func (d *DaemonThresholds) PressureCPUAdmitLabelsV() []string {
+	if d == nil || len(d.PressureCPUAdmitLabels) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(d.PressureCPUAdmitLabels))
+	for _, raw := range d.PressureCPUAdmitLabels {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // PatrolHandoffRSSMBV returns the configured or default patrol handoff RSS

@@ -329,6 +329,30 @@ func autoFeedPreservedCounts(candidates []autoFeedCandidate, query func() (map[s
 	return nil
 }
 
+// intersectAllowLabels narrows an optional configured allow-list by an extra
+// allow-list (such as CPU-pressure-exempt labels). When configured is empty,
+// extra is returned as-is. The second return value is false only when both
+// lists are non-empty and share no labels (nothing can match).
+func intersectAllowLabels(configured, extra []string) ([]string, bool) {
+	extraClean := normalizeAdmitLabels(extra)
+	if len(extraClean) == 0 {
+		return configured, true
+	}
+	if len(configured) == 0 {
+		return extraClean, true
+	}
+	var out []string
+	for _, e := range extraClean {
+		if _, ok := hasAnyLabel(configured, []string{e}); ok {
+			out = append(out, e)
+		}
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
 // autoFeedScheduler tops the dispatch queue up to the configured floor from
 // `bd ready`. Returns the number of beads enqueued.
 //
@@ -336,6 +360,13 @@ func autoFeedPreservedCounts(candidates []autoFeedCandidate, query func() (map[s
 // by `gt sling` (a Mayor LLM turn) and the convoy stranded scan, so dispatch
 // stalls whenever nobody is prompting the Mayor.
 func autoFeedScheduler(townRoot string, floorOverride int, dryRun bool) (*autoFeedResult, error) {
+	return autoFeedSchedulerWithAllowLabels(townRoot, floorOverride, dryRun, nil)
+}
+
+// autoFeedSchedulerWithAllowLabels is autoFeedScheduler optionally restricted
+// to extraAllowLabels (used under CPU-only pressure to top up only lightweight
+// work such as marketing/docs without enqueueing heavy beads).
+func autoFeedSchedulerWithAllowLabels(townRoot string, floorOverride int, dryRun bool, extraAllowLabels []string) (*autoFeedResult, error) {
 	settings, err := config.LoadOrCreateTownSettings(config.TownSettingsPath(townRoot))
 	if err != nil {
 		return nil, fmt.Errorf("loading town settings: %w", err)
@@ -360,11 +391,34 @@ func autoFeedScheduler(townRoot string, floorOverride int, dryRun bool) (*autoFe
 		return result, nil
 	}
 
+	allowLabels, allowPossible := intersectAllowLabels(schedulerCfg.GetAutoFeedLabels(), extraAllowLabels)
+	if !allowPossible {
+		return result, nil
+	}
+	scoped := len(normalizeAdmitLabels(extraAllowLabels)) > 0
+
 	assessments, assessErr := assessScheduledContexts(townRoot)
 	if assessErr != nil {
 		return nil, fmt.Errorf("assessing scheduled contexts: %w", assessErr)
 	}
-	result.ReadyNow = len(readySlingContextsFromAssessments(assessments))
+	readyContexts := readySlingContextsFromAssessments(assessments)
+	if scoped {
+		matchingReady := 0
+		for _, b := range readyContexts {
+			if _, ok := hasAnyLabel(b.Labels, allowLabels); ok {
+				matchingReady++
+			}
+		}
+		result.ReadyNow = matchingReady
+		// Cap scoped CPU-pressure top-up to at most one dispatch batch (min 2,
+		// never exceeding floor) so we feed just enough lightweight work without
+		// stuffing the queue.
+		scopedFloor := min(floor, max(schedulerCfg.GetBatchSize(), 2))
+		result.Floor = scopedFloor
+		floor = scopedFloor
+	} else {
+		result.ReadyNow = len(readyContexts)
+	}
 	// At or above the floor the scan still runs: ready P0/P1 beads are
 	// enqueued regardless of the floor (hq-90b1f3); need only limits P2+.
 	need := max(floor-result.ReadyNow, 0)
@@ -413,7 +467,7 @@ func autoFeedScheduler(townRoot string, floorOverride int, dryRun bool) (*autoFe
 	}
 	result.OpsWorking = countWorkingOpsBeads(townRoot)
 	policy := autoFeedPolicy{
-		AllowLabels:   schedulerCfg.GetAutoFeedLabels(),
+		AllowLabels:   allowLabels,
 		ExcludeLabels: schedulerCfg.DispatchExcludeLabels(),
 		MaxOpsSlots:   schedulerCfg.GetAutoFeedMaxOpsSlots(),
 		OpsWorking:    result.OpsWorking,
