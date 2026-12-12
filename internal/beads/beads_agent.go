@@ -616,7 +616,40 @@ func (b *Beads) ClearAgentActiveMRIfMatches(id string, expectedMR string) (bool,
 	if id == "" || expectedMR == "" {
 		return false, nil
 	}
+	return b.updateAgentFieldsIf(id,
+		func(_ *Issue, fields *AgentFields) bool { return strings.TrimSpace(fields.ActiveMR) == expectedMR },
+		func(fields *AgentFields) { fields.ActiveMR = "" })
+}
 
+// MarkAgentIdleCleanIfUnchanged writes agent_state=idle and cleanup_status=clean
+// only when the agent bead is still exactly the record a dormant-worker
+// predicate evaluated (hq-mepel8): the same description, status, assignee,
+// structured hook_bead and agent_state columns, and updated_at. It returns
+// true when the write happened; false means the bead changed concurrently.
+func (b *Beads) MarkAgentIdleCleanIfUnchanged(id string, expected *Issue) (bool, error) {
+	if target := b.agentBeadTarget(); target != b {
+		return target.MarkAgentIdleCleanIfUnchanged(id, expected)
+	}
+	id = strings.TrimSpace(id)
+	if id == "" || expected == nil {
+		return false, nil
+	}
+	return b.updateAgentFieldsIf(id,
+		func(issue *Issue, _ *AgentFields) bool {
+			return issue.Description == expected.Description && issue.Status == expected.Status &&
+				issue.Assignee == expected.Assignee && issue.HookBead == expected.HookBead &&
+				issue.AgentState == expected.AgentState && issue.UpdatedAt == expected.UpdatedAt
+		},
+		func(fields *AgentFields) {
+			fields.AgentState = string(AgentStateIdle)
+			fields.CleanupStatus = "clean"
+		})
+}
+
+// updateAgentFieldsIf is the shared compare-and-set path for agent beads: under
+// the agent-bead lock it re-reads the bead and writes mutate's result only when
+// match still holds. A missing bead is a declined (false, nil) write.
+func (b *Beads) updateAgentFieldsIf(id string, match func(*Issue, *AgentFields) bool, mutate func(*AgentFields)) (bool, error) {
 	fl, lockErr := b.lockAgentBead(id)
 	if lockErr != nil {
 		return false, fmt.Errorf("locking agent bead %s: %w", id, lockErr)
@@ -635,11 +668,11 @@ func (b *Beads) ClearAgentActiveMRIfMatches(id string, expectedMR string) (bool,
 	}
 
 	fields := ParseAgentFields(issue.Description)
-	if strings.TrimSpace(fields.ActiveMR) != expectedMR {
+	if !match(issue, fields) {
 		return false, nil
 	}
 
-	fields.ActiveMR = ""
+	mutate(fields)
 	description := FormatAgentDescription(issue.Title, fields)
 	if err := b.Update(id, UpdateOptions{Description: &description}); err != nil {
 		return false, err

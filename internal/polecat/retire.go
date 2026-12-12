@@ -61,7 +61,38 @@ type Retirement struct {
 	// ComposeStopped lists the docker compose projects started in the
 	// sandbox that retirement stopped before archiving it (hq-tlcp6f).
 	ComposeStopped string `json:"compose_stopped,omitempty"`
+	// Dormant marks a worker released by the dormant predicate (hq-mepel8):
+	// abandoned before gt done with an empty hook, or left on another
+	// worker's branch. ForeignBranch is the latter; the branch is kept.
+	Dormant       bool   `json:"dormant,omitempty"`
+	ForeignBranch bool   `json:"foreign_branch,omitempty"`
+	LastActivity  string `json:"last_activity,omitempty"`
 }
+
+// Dormant-worker thresholds (hq-mepel8): how long an abandoned worker's
+// session and every activity signal must have been quiet.
+const (
+	dormantSessionQuiet = 30 * time.Minute
+	dormantActivityAge  = 2 * time.Hour
+	// dormantMaxRemoteChecks bounds the ls-remote calls spent proving that a
+	// tracking ref containing HEAD is still contained by its live origin tip.
+	dormantMaxRemoteChecks = 20
+)
+
+// dormantIgnoredAllowlist names the only ignored paths a dormant sandbox may
+// hold (hq-mepel8 review): pure build/cache directories, plus .delivery,
+// which retirement moves into the evidence archive instead of deleting. Any
+// other ignored file (.polecat-checkpoint.json, .env*, *.tfvars, generated
+// SDKs, .beads, .runtime, ...) keeps the worker: the forced worktree removal
+// would delete it unchecked.
+var dormantIgnoredAllowlist = map[string]bool{
+	"node_modules": true, ".venv": true, "__pycache__": true, ".pytest_cache": true,
+	".ruff_cache": true, ".mypy_cache": true, "coverage": true, "htmlcov": true,
+	".cache": true, ".delivery": true,
+}
+
+// dormantNow is the clock for dormant-activity checks; tests shift it.
+var dormantNow = time.Now
 
 // targetCleanCounterName is the one gt-written file allowed beside the
 // checkout: targetCleanCounterFile in target_clean.go persists the
@@ -120,6 +151,7 @@ func (m *Manager) inspectRetirementWith(name string, opts retireInspectOptions) 
 	if agent == nil || fields == nil {
 		return refuse("agent identity unavailable")
 	}
+	dormant := false
 	switch fields.AgentState {
 	case "done", "idle", "nuked":
 		if fields.HookBead != "" {
@@ -142,7 +174,12 @@ func (m *Manager) inspectRetirementWith(name string, opts retireInspectOptions) 
 		// empty hook), so it still refuses. Every other check still applies.
 		hook := strings.TrimSpace(fields.HookBead)
 		if hook == "" {
-			return refuse("agent_state=working")
+			// hq-mepel8: an empty hook proves nothing by itself; only the full
+			// dormant predicate below (no session or recent heartbeat, an empty
+			// git status, no unlisted ignored files, verified on origin, quiet
+			// for 2h) may release this worker.
+			dormant = true
+			break
 		}
 		disposition, why := m.hookDisposition(hook, name)
 		if disposition == "" {
@@ -153,26 +190,20 @@ func (m *Manager) inspectRetirementWith(name string, opts retireInspectOptions) 
 	default:
 		return refuse("agent_state=" + fields.AgentState)
 	}
-	if fields.PushFailed || fields.MRFailed {
-		return refuse("unfinished push or MR recovery")
-	}
-	assigned, err := m.beads.ListByAssignee(m.assigneeID(name))
-	if err != nil {
+	if blocker, err := m.retirementWorkBlocker(name, fields); err != nil {
 		return r, nil, err
+	} else if blocker != "" {
+		return refuse(blocker)
 	}
-	for _, issue := range assigned {
-		if issue != nil && !beads.IsAgentBead(issue) && !beads.IssueStatus(issue.Status).IsTerminal() {
-			return refuse("assigned work remains: " + issue.ID)
+	var facts dormantFacts
+	if dormant {
+		// The sandbox process scan below runs for every route.
+		blocker, f := m.dormantSandboxBlocker(name, agent, fields, false)
+		if blocker != "" {
+			return refuse("agent_state=" + fields.AgentState + ": " + blocker)
 		}
-	}
-	if fields.ActiveMR != "" {
-		mr, err := m.beads.Show(fields.ActiveMR)
-		if err != nil && !errors.Is(err, beads.ErrNotFound) {
-			return r, nil, err
-		}
-		if mr != nil && !beads.IssueStatus(mr.Status).IsTerminal() {
-			return refuse("pending MR: " + mr.ID)
-		}
+		facts = f
+		r.Dormant, r.LastActivity = true, f.last.UTC().Format(time.RFC3339)
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -207,14 +238,40 @@ func (m *Manager) inspectRetirementWith(name string, opts retireInspectOptions) 
 			return r, nil, err
 		}
 		meta, ok := ParseBranchName(r.Branch)
-		if !ok || meta.Polecat != name {
-			return refuse("branch does not belong to worker")
-		}
-		if r.Source == "" {
+		switch {
+		case !ok || meta.Polecat != name:
+			// hq-mepel8: same-MR custody transfers leave this checkout on
+			// another worker's branch. Release only this sandbox, only when
+			// the full dormant predicate holds; the branch ref is never
+			// deleted (worktree removal leaves refs alone). Every check below
+			// still applies, with the branch's own issue as the source.
+			if opts.ignoreSession {
+				return refuse("branch does not belong to worker")
+			}
+			if !r.Dormant {
+				blocker, f := m.dormantSandboxBlocker(name, agent, fields, false)
+				if blocker != "" {
+					return refuse("branch does not belong to worker; " + blocker)
+				}
+				facts = f
+				r.Dormant, r.LastActivity = true, f.last.UTC().Format(time.RFC3339)
+			}
+			r.ForeignBranch = true
+			r.Source = ""
+			if ok {
+				r.Source = meta.Issue
+			}
+		case r.Dormant:
+			// gt done never ran, so last_source_issue may name an earlier
+			// assignment: the checked-out branch names this checkout's source.
 			r.Source = meta.Issue
-		}
-		if r.Source == "" || r.Source != meta.Issue {
-			return refuse("source identity mismatch")
+		default:
+			if r.Source == "" {
+				r.Source = meta.Issue
+			}
+			if r.Source == "" || r.Source != meta.Issue {
+				return refuse("source identity mismatch")
+			}
 		}
 		state, err := g.CheckUncommittedWork()
 		if err != nil {
@@ -272,11 +329,17 @@ func (m *Manager) inspectRetirementWith(name string, opts retireInspectOptions) 
 				// exact HEAD is the live tip of the worker's branch on origin.
 				// The source must then have left this worker (checked below).
 				// Anything not pushed at HEAD keeps the original refusal.
-				if why := pushedBranchBlocker(g, r.Branch, r.Head); why != "" {
+				if why := pushedBranchBlocker(g, r.Branch, r.Head); why == "" {
+					preservedBy = "origin_branch"
+					r.RemoteBranch = "origin/" + r.Branch
+				} else if r.Dormant && facts.preservedBy != "" {
+					// hq-mepel8: ls-remote proved a live origin branch contains
+					// HEAD (dormantPreservation); nothing is pushed.
+					preservedBy = facts.preservedBy
+					r.RemoteBranch = facts.remoteRef
+				} else {
 					return refuse(unlanded + why)
 				}
-				preservedBy = "origin_branch"
-				r.RemoteBranch = "origin/" + r.Branch
 			}
 		}
 		r.PreservedBy = preservedBy
@@ -348,6 +411,386 @@ func (m *Manager) inspectRetirementWith(name string, opts retireInspectOptions) 
 	return r, agent, nil
 }
 
+// retirementWorkBlocker reports live work that pins a worker in every route:
+// unfinished push/MR recovery, non-terminal assigned (non-agent) beads, or a
+// non-terminal active_mr. Lookup failures are errors.
+func (m *Manager) retirementWorkBlocker(name string, fields *beads.AgentFields) (string, error) {
+	if fields.PushFailed || fields.MRFailed {
+		return "unfinished push or MR recovery", nil
+	}
+	assigned, err := m.beads.ListByAssignee(m.assigneeID(name))
+	if err != nil {
+		return "", err
+	}
+	for _, issue := range assigned {
+		if issue != nil && !beads.IsAgentBead(issue) && !beads.IssueStatus(issue.Status).IsTerminal() {
+			return "assigned work remains: " + issue.ID, nil
+		}
+	}
+	if fields.ActiveMR != "" {
+		mr, err := m.beads.Show(fields.ActiveMR)
+		if err != nil && !errors.Is(err, beads.ErrNotFound) {
+			return "", err
+		}
+		if mr != nil && !beads.IssueStatus(mr.Status).IsTerminal() {
+			return "pending MR: " + mr.ID, nil
+		}
+	}
+	return "", nil
+}
+
+// dormantFacts are what the dormant predicate proved about a worker.
+type dormantFacts struct {
+	last        time.Time
+	preservedBy string // "target", "origin_branch" or "origin_ref"; "" without a checkout
+	remoteRef   string
+}
+
+// dormantRetirable is the complete abandoned-worker predicate (hq-mepel8),
+// shared by retirement and `gt polecat reconcile --dormant`:
+// (a) no live tmux session, no session heartbeat within 30m, and no live
+// process or async preflight in the sandbox; (b) no hook and no non-terminal
+// assigned (non-agent) bead; (c) active_mr empty or terminal, no push/MR
+// failure, and no pending MR for the branch or source; (d) a clean checkout
+// without a branch-local stash; (e) HEAD on the target or contained in a
+// branch verified live on origin; (f) last activity older than 2h. Any
+// unknown fact keeps the worker. On success reason is evidence.
+func (m *Manager) dormantRetirable(name string, agent *beads.Issue, fields *beads.AgentFields) (bool, string) {
+	if agent == nil || fields == nil {
+		return false, "agent identity unavailable"
+	}
+	if blocker, err := m.retirementWorkBlocker(name, fields); err != nil {
+		return false, "dormant work lookup failed: " + err.Error()
+	} else if blocker != "" {
+		return false, blocker
+	}
+	blocker, facts := m.dormantSandboxBlocker(name, agent, fields, true)
+	if blocker != "" {
+		return false, blocker
+	}
+	branch, source := strings.TrimSpace(fields.Branch), strings.TrimSpace(fields.LastSourceIssue)
+	if _, err := os.Lstat(m.clonePath(name)); err == nil {
+		current, err := git.NewGit(m.clonePath(name)).CurrentBranch()
+		if err != nil {
+			return false, "dormant branch unknown: " + err.Error()
+		}
+		branch = current
+	}
+	if meta, ok := ParseBranchName(branch); ok && meta.Issue != "" {
+		source = meta.Issue
+	}
+	if blocker := PendingMRBlocker(m.beads, name, branch, source); blocker != "" {
+		return false, blocker
+	}
+	reason := "dormant: last_activity=" + facts.last.UTC().Format(time.RFC3339)
+	if facts.preservedBy != "" {
+		reason += " preserved_by=" + facts.preservedBy + " " + facts.remoteRef
+	}
+	return true, reason
+}
+
+// dormantSandboxBlocker checks the session, checkout and activity parts of
+// the dormant predicate: (a), (d), (e) and (f). inspectRetirementWith runs
+// the sandbox process scan for every route itself, so it passes
+// scanProcesses=false.
+//
+// Last activity is the newest of: the agent bead updated_at (required; spawn,
+// every state change and gt done write it), the session heartbeat, the
+// worktree HEAD reflog (checkouts, commits, resets) and the HEAD commit time.
+// Any one recent signal keeps the worker.
+func (m *Manager) dormantSandboxBlocker(name string, agent *beads.Issue, fields *beads.AgentFields, scanProcesses bool) (string, dormantFacts) {
+	var facts dormantFacts
+	now := dormantNow()
+	if state := beads.AgentState(fields.AgentState); state.ProtectsFromCleanup() {
+		return "agent_state=" + fields.AgentState + " protects from cleanup", facts
+	}
+	// Both hook records must be empty: the description field and the
+	// structured hook_bead column (hq-mepel8 review).
+	if hook := strings.TrimSpace(fields.HookBead); hook != "" {
+		return "hook remains set: " + hook, facts
+	}
+	if hook := strings.TrimSpace(agent.HookBead); hook != "" {
+		return "hook_bead column remains set: " + hook, facts
+	}
+	if blocker := m.brokenIdleReclaimSessionBlocker(name); blocker != "" {
+		return "dormant session check: " + blocker, facts
+	}
+	last, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(agent.UpdatedAt))
+	if err != nil {
+		return "dormant activity unknown: agent updated_at=" + orUnknown(agent.UpdatedAt), facts
+	}
+	sessionName := session.PolecatSessionName(session.PrefixFor(m.rig.Name), name)
+	if hb := ReadSessionHeartbeat(m.townRoot, sessionName); hb != nil {
+		if now.Sub(hb.Timestamp) < dormantSessionQuiet {
+			return "dormant session check: session active within " + dormantSessionQuiet.String(), facts
+		}
+		if hb.Timestamp.After(last) {
+			last = hb.Timestamp
+		}
+	}
+	if scanProcesses {
+		if blocker := WorktreeActivityBlocker(m.rig.Path, m.polecatDir(name), time.Now()); blocker != "" {
+			return blocker, facts
+		}
+	}
+	clone := m.clonePath(name)
+	if _, err := os.Lstat(clone); err == nil {
+		g := git.NewGit(clone)
+		if blocker := dormantCheckoutBlocker(g, clone); blocker != "" {
+			return blocker, facts
+		}
+		head, err := g.Rev("HEAD")
+		if err != nil {
+			return "dormant git state unknown: " + err.Error(), facts
+		}
+		branch, err := g.CurrentBranch()
+		if err != nil {
+			return "dormant git state unknown: " + err.Error(), facts
+		}
+		var why string
+		facts.preservedBy, facts.remoteRef, why = m.dormantPreservation(g, clone, branch, head)
+		if why != "" {
+			return why, facts
+		}
+		for _, t := range []time.Time{headCommitTime(clone), headReflogTime(clone)} {
+			if t.After(last) {
+				last = t
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return "dormant checkout unavailable: " + err.Error(), facts
+	}
+	if now.Sub(last) < dormantActivityAge {
+		return "dormant activity too recent: last_activity=" + last.UTC().Format(time.RFC3339), facts
+	}
+	facts.last = last
+	return "", facts
+}
+
+// dormantPreservation is dormant predicate (e): a branch that is live on
+// origin right now (one `git ls-remote --heads origin`) must contain HEAD.
+// Local remote-tracking refs are never evidence (they are not pruned): they
+// only nominate candidates whose live tip is then checked. A live tip not
+// present locally is fetched first (the target and the worker's branch). Any
+// ls-remote or fetch failure keeps the worker. Nothing is ever pushed.
+func (m *Manager) dormantPreservation(g *git.Git, clone, branch, head string) (string, string, string) {
+	out, err := retirementGitOutput(clone, "ls-remote", "--heads", "origin")
+	if err != nil {
+		return "", "", "dormant preservation unverifiable: ls-remote origin: " + err.Error()
+	}
+	live := map[string]string{}
+	for _, line := range strings.Split(out, "\n") {
+		sha, ref, ok := strings.Cut(strings.TrimSpace(line), "\t")
+		if ok && strings.HasPrefix(ref, "refs/heads/") {
+			live[strings.TrimPrefix(ref, "refs/heads/")] = sha
+		}
+	}
+	defaultBranch := m.rig.DefaultBranch()
+	kind := func(name string) string {
+		switch name {
+		case defaultBranch:
+			return "target"
+		case branch:
+			return "origin_branch"
+		}
+		return "origin_ref"
+	}
+	// The target and the worker's own branch first; fetch their tip if needed.
+	for _, name := range []string{defaultBranch, branch} {
+		sha := live[name]
+		if name == "" || sha == "" {
+			continue
+		}
+		if sha != head && !retirementCommitExists(clone, sha) {
+			if _, err := retirementGitOutput(clone, "fetch", "--no-tags", "-q", "origin", "refs/heads/"+name); err != nil {
+				return "", "", "dormant preservation unverifiable: fetch origin " + name + ": " + err.Error()
+			}
+		}
+		if sha == head {
+			return kind(name), "origin/" + name, ""
+		}
+		if contained, err := g.IsAncestor(head, sha); err == nil && contained {
+			return kind(name), "origin/" + name, ""
+		}
+	}
+	for name, sha := range live {
+		if sha == head {
+			return kind(name), "origin/" + name, ""
+		}
+	}
+	// Other branches: local tracking refs nominate candidates; only their
+	// live tip, when present locally, can prove containment.
+	refs, err := retirementGitOutput(clone, "for-each-ref", "--contains", head, "--format=%(refname:lstrip=3)", "refs/remotes/origin/")
+	if err != nil {
+		return "", "", "dormant preservation unverifiable: " + err.Error()
+	}
+	checked := 0
+	for _, name := range strings.Split(refs, "\n") {
+		sha := live[strings.TrimSpace(name)]
+		if sha == "" || !retirementCommitExists(clone, sha) {
+			continue
+		}
+		if checked == dormantMaxRemoteChecks {
+			break
+		}
+		checked++
+		if contained, err := g.IsAncestor(head, sha); err == nil && contained {
+			return kind(name), "origin/" + name, ""
+		}
+	}
+	return "", "", "dormant but unpreserved"
+}
+
+func retirementCommitExists(clone, sha string) bool {
+	_, err := retirementGitOutput(clone, "cat-file", "-e", sha+"^{commit}")
+	return err == nil
+}
+
+// dormantCheckoutBlocker is dormant predicate (d), stricter than the merged
+// path (hq-mepel8 review): `git status --porcelain` must be empty, with no
+// runtime-path exclusions, no branch-local stash may exist, and every ignored
+// path must sit under dormantIgnoredAllowlist.
+func dormantCheckoutBlocker(g *git.Git, clone string) string {
+	// --ignored=matching lists an ignored directory only when the directory
+	// itself matches a pattern (node_modules/), and otherwise each ignored
+	// file, so a cache allowlist cannot hide a sibling .env.
+	status, err := retirementGitOutput(clone, "status", "--porcelain", "--ignored=matching", "--untracked-files=all")
+	if err != nil {
+		return "dormant git state unknown: " + err.Error()
+	}
+	dirty := 0
+	var ignored []string
+	for _, line := range strings.Split(status, "\n") {
+		switch {
+		case line == "":
+		case strings.HasPrefix(line, "!! "):
+			ignored = append(ignored, strings.TrimPrefix(line, "!! "))
+		default:
+			dirty++
+		}
+	}
+	if dirty > 0 {
+		return fmt.Sprintf("dormant but dirty: %d uncommitted or untracked paths", dirty)
+	}
+	stashes, err := g.StashCount()
+	if err != nil {
+		return "dormant git state unknown: " + err.Error()
+	}
+	if stashes > 0 {
+		return fmt.Sprintf("dormant but dirty: %d stash entries", stashes)
+	}
+	for _, path := range ignored {
+		if path = strings.Trim(strings.TrimSpace(path), `"`); path != "" && !dormantIgnoredAllowed(path) {
+			return "dormant but holds ignored files: " + path
+		}
+	}
+	return ""
+}
+
+// dormantIgnoredAllowed reports whether an ignored path (a directory when it
+// ends in "/") lies inside an allowlisted cache directory, or is a *.pyc.
+func dormantIgnoredAllowed(path string) bool {
+	dir := strings.HasSuffix(path, "/")
+	parts := strings.Split(strings.TrimSuffix(path, "/"), "/")
+	if !dir {
+		if strings.HasSuffix(parts[len(parts)-1], ".pyc") {
+			return true
+		}
+		parts = parts[:len(parts)-1]
+	}
+	for _, part := range parts {
+		if dormantIgnoredAllowlist[part] {
+			return true
+		}
+	}
+	return false
+}
+
+func orUnknown(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "<unknown>"
+	}
+	return s
+}
+
+func retirementGitOutput(dir string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, "git", args...)
+	command.Dir = dir
+	out, err := command.Output()
+	return strings.TrimSpace(string(out)), err
+}
+
+func headCommitTime(clone string) time.Time {
+	out, err := retirementGitOutput(clone, "log", "-1", "--format=%ct", "HEAD")
+	if err != nil {
+		return time.Time{}
+	}
+	return unixSeconds(out)
+}
+
+// headReflogTime is when this worktree's HEAD last moved (checkout, commit,
+// reset). A missing reflog contributes nothing; updated_at is still required.
+func headReflogTime(clone string) time.Time {
+	out, err := retirementGitOutput(clone, "reflog", "-1", "--date=unix", "--format=%gd", "HEAD")
+	if err != nil {
+		return time.Time{}
+	}
+	if open, end := strings.Index(out, "@{"), strings.LastIndex(out, "}"); open >= 0 && end > open+2 {
+		return unixSeconds(out[open+2 : end])
+	}
+	return time.Time{}
+}
+
+func unixSeconds(s string) time.Time {
+	var secs int64
+	if _, err := fmt.Sscan(strings.TrimSpace(s), &secs); err != nil || secs <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(secs, 0)
+}
+
+// ReconcileDormant applies the dormant predicate to one worker under its
+// lifecycle lock and, unless dryRun, compare-and-sets agent_state=idle and
+// cleanup_status=clean against the exact bead it evaluated. It never removes
+// anything and does not require a terminal source issue.
+func (m *Manager) ReconcileDormant(name string, dryRun bool) (eligible, applied bool, reason string, err error) {
+	if !retirementName.MatchString(name) {
+		return false, false, "invalid worker name", nil
+	}
+	fl, err := m.lockPolecat(name)
+	if err != nil {
+		return false, false, "", err
+	}
+	defer fl.Unlock()
+	agent, fields, err := m.agentBeads().GetAgentBead(m.agentBeadID(name))
+	if err != nil {
+		return false, false, "", err
+	}
+	if agent == nil || fields == nil {
+		return false, false, "agent identity unavailable", nil
+	}
+	switch fields.AgentState {
+	case "working", "done", "idle":
+	default:
+		// stuck/awaiting-gate/paused protect from cleanup (ProtectsFromCleanup).
+		return false, false, "agent_state=" + orUnknown(fields.AgentState), nil
+	}
+	ok, reason := m.dormantRetirable(name, agent, fields)
+	if !ok || dryRun {
+		return ok, false, reason, nil
+	}
+	marked, err := m.agentBeads().MarkAgentIdleCleanIfUnchanged(m.agentBeadID(name), agent)
+	if err != nil {
+		return true, false, reason, err
+	}
+	if !marked {
+		return true, false, "agent bead changed concurrently; not reconciled", nil
+	}
+	return true, true, reason, nil
+}
+
 // InspectIdleClean reports, under the per-polecat lifecycle lock, whether the
 // worker would be retirable if its idle session were stopped (hq-0fjoiu,
 // polecat.max_idle_clean). It runs every retirement predicate except the
@@ -408,6 +851,17 @@ func (m *Manager) RetireMerged(name string, dryRun bool) (Retirement, error) {
 	if fresh != r || latest == nil || agent.Description != latest.Description {
 		return r, fmt.Errorf("retirement facts changed; preserving sandbox")
 	}
+	if r.Dormant {
+		// hq-mepel8: compare-and-set idle/clean against the exact bead the
+		// predicate evaluated, under the agent-bead lock, before any removal.
+		marked, err := m.agentBeads().MarkAgentIdleCleanIfUnchanged(m.agentBeadID(name), latest)
+		if err != nil {
+			return r, err
+		}
+		if !marked {
+			return r, fmt.Errorf("agent bead changed; preserving dormant sandbox")
+		}
+	}
 	// hq-tlcp6f: stop the compose stacks this polecat started before its
 	// sandbox is archived, so no running stack writes into bind mounts
 	// mid-copy. Best effort; a docker failure never blocks retirement.
@@ -462,7 +916,8 @@ func (m *Manager) RetireMerged(name string, dryRun bool) (Retirement, error) {
 		delta := *r.HostFreeAfter - *r.HostFreeBefore
 		r.HostFreeDelta = &delta
 	}
-	if r.PreservedBy == "origin_branch" {
+	// A foreign branch's source belongs to its other worker: no note there.
+	if (r.PreservedBy == "origin_branch" || r.PreservedBy == "origin_ref") && !r.ForeignBranch {
 		r.SourceNote = m.noteRetiredBranchOnSource(r)
 	}
 	if err := m.resetAgentBeadForReuse(m.agentBeadID(name), "merged sandbox retired"); err != nil {
@@ -894,8 +1349,12 @@ func (m *Manager) noteRetiredBranchOnSource(r Retirement) string {
 			return "present"
 		}
 	}
-	text := fmt.Sprintf("Polecat %s/%s was retired; its work is preserved at origin/%s @%s. Resume from it rather than starting over.",
-		r.Rig, r.Worker, r.Branch, r.Head)
+	remote := r.RemoteBranch
+	if remote == "" {
+		remote = "origin/" + r.Branch
+	}
+	text := fmt.Sprintf("Polecat %s/%s was retired; its work is preserved at %s @%s. Resume from it rather than starting over.",
+		r.Rig, r.Worker, remote, r.Head)
 	if r.SourceDisposition == "terminal" {
 		text += fmt.Sprintf(" This bead is closed but HEAD is not on %s; check the landing.", r.Target)
 	}

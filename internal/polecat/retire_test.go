@@ -84,7 +84,7 @@ if os.path.basename(sys.argv[0])=='tmux':
 if m.get('lookupError'): print('synthetic lookup failure',file=sys.stderr);sys.exit(1)
 if 'show' in a:
  ident=[x for x in a[a.index('show')+1:] if not x.startswith('-')][0]
- if 'polecat' in ident: print(json.dumps([{'id':ident,'title':'worker','status':'open','issue_type':'task','labels':['gt:agent'],'description':m['description']}]))
+ if 'polecat' in ident: print(json.dumps([{'id':ident,'title':'worker','status':'open','issue_type':'task','labels':['gt:agent'],'description':m['description'],'updated_at':m.get('updatedAt',''),'hook_bead':m.get('hookColumn','')}]))
  elif ident=='gt-task': print(json.dumps([{'id':ident,'status':m['sourceStatus'],'issue_type':'task','assignee':m.get('sourceAssignee','')}]))
  elif ident=='gt-mr': print(json.dumps([{'id':ident,'status':'blocked','labels':['gt:merge-request']}]))
  else: print('unknown issue',file=sys.stderr);sys.exit(1)
@@ -94,6 +94,7 @@ elif 'comments' in a: print(json.dumps(m.get('comments',[])))
 elif 'list' in a: print(json.dumps(m['mrs'] if any('gt:merge-request' in x for x in a) else m['assigned']))
 elif 'update' in a:
  if '--description' in a: m['description']=a[a.index('--description')+1]
+ if '--body-file=-' in a: m['description']=sys.stdin.read();m.setdefault('history',[]).append(m['description'])
  json.dump(m,open(p,'w'));print('{}')
 else: print('[]')
 `

@@ -73,3 +73,15 @@ func TestPolecatCloneLacksGit(t *testing.T) {
 		t.Fatal("a worktree .git file means a worktree")
 	}
 }
+
+// TestPolecatReconcileDormantFlagDefaultsOff guards that --dormant exists and
+// is opt-in, so default reconciliation still requires a terminal source.
+func TestPolecatReconcileDormantFlagDefaultsOff(t *testing.T) {
+	flag := polecatReconcileCmd.Flags().Lookup("dormant")
+	if flag == nil {
+		t.Fatal("gt polecat reconcile has no --dormant flag")
+	}
+	if flag.DefValue != "false" {
+		t.Fatalf("--dormant default = %s, want false", flag.DefValue)
+	}
+}

@@ -93,7 +93,11 @@ func init() {
 				return json.NewEncoder(cmd.OutOrStdout()).Encode(results)
 			}
 			for _, r := range results {
-				fmt.Fprintf(cmd.OutOrStdout(), "%s/%s: %s %s\n", r.Rig, r.Worker, r.Status, r.Reason)
+				status := r.Status
+				if r.Dormant && (status == "eligible" || status == "retired") {
+					status += " (dormant)"
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "%s/%s: %s %s\n", r.Rig, r.Worker, status, r.Reason)
 			}
 			return nil
 		}}

@@ -41,6 +41,7 @@ var (
 	polecatReconcileJSON              bool
 	polecatReconcileClearPushFailed   bool
 	polecatReconcileClearTerminalHook bool
+	polecatReconcileDormant           bool
 )
 
 // polecatReconcileReport is the auditable record of one reconciliation attempt.
@@ -62,6 +63,9 @@ type polecatReconcileReport struct {
 
 	SelfCleanStep       string `json:"self_clean_step,omitempty"`
 	SelfCleanStepStatus string `json:"self_clean_step_status,omitempty"`
+
+	// Dormant holds the dormant predicate's evidence when --dormant is used.
+	Dormant string `json:"dormant,omitempty"`
 
 	Planned  []string `json:"planned_actions"`
 	Applied  []string `json:"applied_actions"`
@@ -102,6 +106,19 @@ branch and historical completion evidence are retained. --clear-terminal-hook al
 permits clearing a legacy pointer to that exact, independently terminal source,
 without reopening the source or closing other work. Default behavior is unchanged.
 
+With --dormant, precondition 4 is replaced by the dormant-worker predicate
+shared with 'gt polecat retire' (hq-mepel8), for workers abandoned before
+gt done (unslung, respec-abandoned, crashed): no session, no session
+heartbeat in 30m and no live process or async preflight in the sandbox; no
+hook, push/MR failure or active assigned work; active_mr and branch/source
+MRs empty or terminal; an empty git status (tracked and untracked), no
+stash, and no ignored files outside a build-cache allowlist; HEAD contained
+in a branch that ls-remote shows live on origin; last activity older than
+2h. stuck/paused workers never qualify. Every
+other precondition still applies. agent_state=idle and cleanup_status=clean
+are then written with a compare-and-set. --dormant cannot be combined with
+--clear-push-failed or --clear-terminal-hook.
+
 This is deliberately not a nuke. After reconciling, run
 'gt polecat check-recovery' for an independent verdict before any nuke.
 
@@ -109,7 +126,8 @@ Examples:
   gt polecat reconcile bridge_town_core/dag --dry-run
   gt polecat reconcile bridge_town_core/dag
   gt polecat reconcile bridge_town_core/dag --json
-  gt polecat reconcile kasb_core/crater --clear-push-failed`,
+  gt polecat reconcile kasb_core/crater --clear-push-failed
+  gt polecat reconcile bridge_town_core/dag --dormant --dry-run`,
 	Args:         cobra.ExactArgs(1),
 	RunE:         runPolecatReconcile,
 	SilenceUsage: true,
@@ -124,6 +142,10 @@ func init() {
 		"Clear a stale push failure only after all terminal-work and Git-preservation checks pass")
 	polecatReconcileCmd.Flags().BoolVar(&polecatReconcileClearTerminalHook, "clear-terminal-hook", false,
 		"Clear only a legacy hook to this exact terminal source after all preservation checks pass")
+	polecatReconcileCmd.Flags().BoolVar(&polecatReconcileDormant, "dormant", false,
+		"Reconcile an abandoned dormant worker without requiring a terminal source issue")
+	polecatReconcileCmd.MarkFlagsMutuallyExclusive("dormant", "clear-push-failed")
+	polecatReconcileCmd.MarkFlagsMutuallyExclusive("dormant", "clear-terminal-hook")
 	polecatCmd.AddCommand(polecatReconcileCmd)
 }
 
@@ -205,7 +227,10 @@ func runPolecatReconcile(cmd *cobra.Command, args []string) error {
 	}
 
 	// --- precondition 4: source product bead is terminal ---------------------
-	if report.SourceIssue == "" {
+	// --dormant replaces this with the dormant predicate, evaluated below.
+	if polecatReconcileDormant {
+		// Abandoned work need not have a terminal (or known) source issue.
+	} else if report.SourceIssue == "" {
 		report.Refusals = append(report.Refusals,
 			"source_issue is unknown; cannot prove the work landed")
 	} else {
@@ -297,6 +322,18 @@ func runPolecatReconcile(cmd *cobra.Command, args []string) error {
 		report.Planned = append(report.Planned, "set agent_state=idle and cleanup_status=clean")
 	}
 
+	if polecatReconcileDormant && len(report.Planned) > 0 {
+		eligible, _, reason, dormantErr := mgr.ReconcileDormant(polecatName, true)
+		switch {
+		case dormantErr != nil:
+			report.Refusals = append(report.Refusals, fmt.Sprintf("dormant predicate lookup_error: %v", dormantErr))
+		case !eligible:
+			report.Refusals = append(report.Refusals, "dormant predicate: "+reason)
+		default:
+			report.Dormant = reason
+		}
+	}
+
 	if len(report.Refusals) > 0 {
 		report.Verdict = reconcileVerdictRefused
 		return emitReconcileReport(report)
@@ -375,6 +412,19 @@ func runPolecatReconcile(cmd *cobra.Command, args []string) error {
 			return emitReconcileReport(report)
 		}
 		report.Applied = append(report.Applied, fmt.Sprintf("closed %s", selfCleanID))
+	}
+
+	if polecatReconcileDormant {
+		// Re-evaluate under the lifecycle lock and compare-and-set the state.
+		_, applied, reason, dormantErr := mgr.ReconcileDormant(polecatName, false)
+		if dormantErr != nil || !applied {
+			report.Verdict = reconcileVerdictRefused
+			report.Refusals = append(report.Refusals,
+				fmt.Sprintf("dormant agent_state/cleanup_status write declined: %s %v", reason, orNil(dormantErr)))
+			return emitReconcileReport(report)
+		}
+		report.Applied = append(report.Applied, "set agent_state=idle cleanup_status=clean (dormant, compare-and-set)")
+		return emitReconcileReport(report)
 	}
 
 	idle := string(beads.AgentStateIdle)
@@ -504,6 +554,13 @@ func firstNonEmptyReconcile(values ...string) string {
 	return ""
 }
 
+func orNil(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
 func orUnset(s string) string {
 	if strings.TrimSpace(s) == "" {
 		return "unset"
@@ -535,6 +592,9 @@ func emitReconcileReport(report *polecatReconcileReport) error {
 			fmt.Printf("Session: %s\n", report.SessionName)
 		} else {
 			fmt.Printf("Session: none\n")
+		}
+		if report.Dormant != "" {
+			fmt.Printf("Dormant: %s\n", report.Dormant)
 		}
 		if report.SelfCleanStep != "" {
 			fmt.Printf("Orphan self-clean step: %s (%s)\n", report.SelfCleanStep, report.SelfCleanStepStatus)

@@ -299,7 +299,9 @@ func TestRetireStaleWorkingAgentState(t *testing.T) {
 	for _, tc := range []struct{ name, hook, status, assignee, reason string }{
 		{"hook still this worker's", "gt-task", "in_progress", "testrig/polecats/toast", "agent_state=working hook_bead=gt-task status=in_progress (status=in_progress, assigned to this worker)"},
 		{"hook in progress, owner unknown", "gt-task", "in_progress", "", "agent_state=working hook_bead=gt-task status=in_progress (status=in_progress, owner unknown)"},
-		{"empty hook", "", "closed", "", "agent_state=working"},
+		// hq-mepel8: an empty hook now goes to the dormant predicate, which
+		// still refuses here (the agent bead carries no updated_at).
+		{"empty hook", "", "closed", "", "agent_state=working: dormant activity unknown: agent updated_at=<unknown>"},
 		{"unreadable hook", "gt-unknown", "closed", "", "agent_state=working hook_bead=gt-unknown status=lookup_error"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -1,0 +1,468 @@
+package polecat
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/steveyegge/gastown/internal/beads"
+	"github.com/steveyegge/gastown/internal/session"
+)
+
+// newDormantFixture is an abandoned worker (hq-mepel8): agent_state=working
+// with an empty hook, no session, a released (open, unassigned) source, a
+// clean checkout whose unlanded HEAD is pushed to a separate bare origin, and
+// no activity for three hours.
+func newDormantFixture(t *testing.T) *retirementFixture {
+	t.Helper()
+	f := newRetirementFixture(t)
+	useBareOrigin(t, f)
+	shiftDormantClock(t, 3*time.Hour)
+	f.fields.AgentState = "working"
+	f.fields.CleanupStatus = ""
+	f.model["sourceStatus"] = "open"
+	f.model["updatedAt"] = time.Now().UTC().Format(time.RFC3339)
+	commitUnlanded(t, f, "abandoned")
+	pushWorkerBranch(t, f)
+	f.save(t)
+	return f
+}
+
+// shiftDormantClock makes everything the fixture just wrote look d old.
+func shiftDormantClock(t *testing.T, d time.Duration) {
+	t.Helper()
+	previous := dormantNow
+	dormantNow = func() time.Time { return time.Now().Add(d) }
+	t.Cleanup(func() { dormantNow = previous })
+}
+
+func dormantModel(t *testing.T, f *retirementFixture) (string, []string) {
+	t.Helper()
+	data, err := os.ReadFile(f.modelFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m struct {
+		Description string   `json:"description"`
+		History     []string `json:"history"`
+	}
+	if err := json.Unmarshal(data, &m); err != nil {
+		t.Fatal(err)
+	}
+	return m.Description, m.History
+}
+
+func assertDormantRetired(t *testing.T, f *retirementFixture, r Retirement, err error) {
+	t.Helper()
+	if err != nil || r.Status != "retired" || !r.Dormant || r.LastActivity == "" {
+		t.Fatalf("dormant retirement: %+v %v", r, err)
+	}
+	if _, err := os.Stat(filepath.Dir(f.clone)); !os.IsNotExist(err) {
+		t.Fatal("dormant sandbox was not released")
+	}
+	_, history := dormantModel(t, f)
+	if len(history) == 0 {
+		t.Fatal("agent bead was never updated")
+	}
+	// The compare-and-set idle/clean write precedes removal; the standard
+	// post-retirement reset follows it.
+	first := beads.ParseAgentFields(history[0])
+	if first.AgentState != "idle" || first.CleanupStatus != "clean" {
+		t.Fatalf("first agent write = state %q cleanup %q, want idle/clean", first.AgentState, first.CleanupStatus)
+	}
+	data, err := os.ReadFile(filepath.Join(r.Archive, "retirement.json"))
+	if err != nil || !strings.Contains(string(data), `"dormant": true`) {
+		t.Fatalf("evidence does not record dormant retirement: %s %v", data, err)
+	}
+}
+
+func TestRetireDormantWorkerMarksIdleCleanThenRetires(t *testing.T) {
+	f := newDormantFixture(t)
+	r, err := f.manager.RetireMerged("toast", true)
+	if err != nil || r.Status != "eligible" || !r.Dormant || r.ForeignBranch || r.PreservedBy != "origin_branch" {
+		t.Fatalf("dry run: %+v %v", r, err)
+	}
+	if _, history := dormantModel(t, f); len(history) != 0 {
+		t.Fatalf("dry run wrote the agent bead: %v", history)
+	}
+	r, err = f.manager.RetireMerged("toast", false)
+	assertDormantRetired(t, f, r, err)
+	retirementGit(t, f.repo, "rev-parse", "refs/heads/"+fixtureBranch)
+}
+
+// excludeInRepo adds ignore patterns without touching the tracked .gitignore.
+func excludeInRepo(t *testing.T, f *retirementFixture, patterns ...string) {
+	t.Helper()
+	path := filepath.Join(f.repo, ".git", "info", "exclude")
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(patterns, "\n")+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeSandboxFile(t *testing.T, f *retirementFixture, rel, content string) {
+	t.Helper()
+	path := filepath.Join(f.clone, rel)
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Ignored build/cache output alone does not keep a dormant worker.
+func TestRetireDormantWorkerAllowsCacheOnlyIgnoredFiles(t *testing.T) {
+	f := newDormantFixture(t)
+	excludeInRepo(t, f, "node_modules/", ".venv/", "__pycache__/", "*.pyc", ".pytest_cache/", "coverage/")
+	writeSandboxFile(t, f, "node_modules/pkg/index.js", "x")
+	writeSandboxFile(t, f, ".venv/bin/python", "x")
+	writeSandboxFile(t, f, "apps/api/__pycache__/m.cpython-315.pyc", "x")
+	writeSandboxFile(t, f, "tool.pyc", "x")
+	writeSandboxFile(t, f, ".pytest_cache/v/cache", "x")
+	writeSandboxFile(t, f, "coverage/lcov.info", "x")
+	r, err := f.manager.RetireMerged("toast", false)
+	assertDormantRetired(t, f, r, err)
+}
+
+// HEAD contained in another branch that ls-remote confirms live on origin.
+func TestRetireDormantWorkerPreservedOnVerifiedOriginRef(t *testing.T) {
+	f := newDormantFixture(t)
+	head := commitUnlanded(t, f, "later")
+	retirementGit(t, f.clone, "push", "-q", "origin", "HEAD:refs/heads/backup/toast")
+	retirementGit(t, f.repo, "fetch", "-q", "origin")
+	r, err := f.manager.RetireMerged("toast", true)
+	if err != nil || r.Status != "eligible" || r.PreservedBy != "origin_ref" || r.RemoteBranch != "origin/backup/toast" || r.Head != head {
+		t.Fatalf("verified origin ref: %+v %v", r, err)
+	}
+}
+
+func TestRetireDormantWorkerRetainedUnlessEveryPreconditionHolds(t *testing.T) {
+	cases := []struct {
+		name, reason string
+		change       func(*testing.T, *retirementFixture)
+	}{
+		{"unpushed commit", "dormant but unpreserved", func(t *testing.T, f *retirementFixture) {
+			commitUnlanded(t, f, "local only")
+		}},
+		{"stale tracking ref only", "dormant but unpreserved", func(t *testing.T, f *retirementFixture) {
+			commitUnlanded(t, f, "local only")
+			retirementGit(t, f.clone, "update-ref", "refs/remotes/origin/"+fixtureBranch, "HEAD")
+		}},
+		{"dirty worktree", "dormant but dirty", func(t *testing.T, f *retirementFixture) {
+			os.WriteFile(filepath.Join(f.clone, "scratch.txt"), []byte("untracked"), 0600)
+		}},
+		// Review item 1: runtime-path exclusions do not apply to dormant workers.
+		{"untracked file under runtime-excluded dir", "dormant but dirty", func(t *testing.T, f *retirementFixture) {
+			writeSandboxFile(t, f, "pkg/coverage/rules.py", "untracked source")
+		}},
+		{"untracked .claude file", "dormant but dirty", func(t *testing.T, f *retirementFixture) {
+			writeSandboxFile(t, f, ".claude/notes.md", "untracked")
+		}},
+		{"edited tracked db", "dormant but dirty", func(t *testing.T, f *retirementFixture) {
+			writeSandboxFile(t, f, "fixture.db", "v1")
+			retirementGit(t, f.clone, "add", "fixture.db")
+			retirementGit(t, f.clone, "commit", "-q", "-m", "fixture db")
+			pushWorkerBranch(t, f)
+			writeSandboxFile(t, f, "fixture.db", "v2")
+		}},
+		// Review item 2: ignored files outside the cache allowlist are never deleted.
+		{"ignored checkpoint", "holds ignored files: .polecat-checkpoint.json", func(t *testing.T, f *retirementFixture) {
+			excludeInRepo(t, f, ".polecat-checkpoint.json", "node_modules/")
+			writeSandboxFile(t, f, ".polecat-checkpoint.json", "{}")
+			writeSandboxFile(t, f, "node_modules/x.js", "x")
+		}},
+		{"ignored env", "holds ignored files: .env.local", func(t *testing.T, f *retirementFixture) {
+			excludeInRepo(t, f, ".env*")
+			writeSandboxFile(t, f, ".env.local", "SECRET=1")
+		}},
+		{"ignored tfvars", "holds ignored files: infra/prod.tfvars", func(t *testing.T, f *retirementFixture) {
+			excludeInRepo(t, f, "*.tfvars")
+			writeSandboxFile(t, f, "infra/prod.tfvars", "x")
+		}},
+		{"ignored generated sdk", "holds ignored files: apps/api/kasb_sdk/", func(t *testing.T, f *retirementFixture) {
+			excludeInRepo(t, f, "kasb_sdk/")
+			writeSandboxFile(t, f, "apps/api/kasb_sdk/client.py", "x")
+		}},
+		// Review item 5: only a live origin branch proves preservation.
+		{"ls-remote fails", "dormant preservation unverifiable", func(t *testing.T, f *retirementFixture) {
+			retirementGit(t, f.repo, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "missing.git"))
+		}},
+		// Review item 4: the structured hook_bead column counts too.
+		{"structured hook column", "hook_bead column remains set: gt-task", func(t *testing.T, f *retirementFixture) {
+			f.model["hookColumn"] = "gt-task"
+		}},
+		// Review item 6: stuck protects from cleanup.
+		{"stuck", "agent_state=stuck", func(t *testing.T, f *retirementFixture) { f.fields.AgentState = "stuck" }},
+		{"stash", "dormant but dirty", func(t *testing.T, f *retirementFixture) {
+			os.WriteFile(filepath.Join(f.clone, "product.txt"), []byte("changed"), 0600)
+			retirementGit(t, f.clone, "stash", "push")
+		}},
+		{"live session", "session_state=running", func(t *testing.T, f *retirementFixture) { f.model["session"] = true }},
+		{"unknown session", "session_state=lookup_error", func(t *testing.T, f *retirementFixture) { f.model["sessionError"] = true }},
+		{"recent session", "session active within", func(t *testing.T, f *retirementFixture) {
+			name := session.PolecatSessionName(session.PrefixFor("testrig"), "toast")
+			TouchSessionHeartbeat(f.manager.townRoot, name)
+			data, _ := json.Marshal(SessionHeartbeat{Timestamp: dormantNow().Add(-10 * time.Minute), State: HeartbeatWorking})
+			os.WriteFile(heartbeatFile(f.manager.townRoot, name), data, 0644)
+		}},
+		{"process in sandbox", "live_process_in_worktree", func(t *testing.T, f *retirementFixture) {
+			f.model["openFile"] = filepath.Join(f.clone, "src")
+		}},
+		{"unknown processes", "worktree_activity=unknown", func(t *testing.T, f *retirementFixture) {
+			f.model["openFileError"] = true
+		}},
+		{"hook still this worker's", "hook_bead=gt-task", func(t *testing.T, f *retirementFixture) {
+			f.fields.HookBead = "gt-task"
+			f.model["sourceStatus"] = "hooked"
+			f.model["sourceAssignee"] = "testrig/polecats/toast"
+		}},
+		{"stuck with hook", "agent_state=stuck", func(t *testing.T, f *retirementFixture) {
+			f.fields.AgentState = "stuck"
+			f.fields.HookBead = "gt-task"
+		}},
+		{"assigned bead", "assigned work remains", func(t *testing.T, f *retirementFixture) {
+			f.model["assigned"] = []any{map[string]any{"id": "gt-other", "status": "in_progress", "issue_type": "task"}}
+		}},
+		{"blocked active MR", "pending MR: gt-mr", func(t *testing.T, f *retirementFixture) { f.fields.ActiveMR = "gt-mr" }},
+		{"push failed", "unfinished push or MR recovery", func(t *testing.T, f *retirementFixture) { f.fields.PushFailed = true }},
+		{"recent activity", "dormant activity too recent", func(t *testing.T, f *retirementFixture) {
+			f.model["updatedAt"] = dormantNow().Add(-time.Hour).UTC().Format(time.RFC3339)
+		}},
+		{"unknown activity", "dormant activity unknown", func(t *testing.T, f *retirementFixture) { f.model["updatedAt"] = "" }},
+		{"spawning", "agent_state=spawning", func(t *testing.T, f *retirementFixture) { f.fields.AgentState = "spawning" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDormantFixture(t)
+			tc.change(t, f)
+			f.save(t)
+			r, err := f.manager.RetireMerged("toast", false)
+			if err != nil || r.Status != "retained" || !strings.Contains(r.Reason, tc.reason) {
+				t.Fatalf("want retained with %q, got %+v %v", tc.reason, r, err)
+			}
+			if _, err := os.Stat(f.clone); err != nil {
+				t.Fatal("dormant worker removed")
+			}
+			if _, history := dormantModel(t, f); len(history) != 0 {
+				t.Fatalf("retained worker's agent bead was written: %v", history)
+			}
+		})
+	}
+}
+
+// Review item 3: lsof is found off PATH, and its absence keeps the worker.
+func TestLsofBinaryFallsBackOffPath(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	previous := lsofFallback
+	t.Cleanup(func() { lsofFallback = previous })
+	stub := filepath.Join(t.TempDir(), "lsof")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	lsofFallback = stub
+	if got, err := lsofBinary(); err != nil || got != stub {
+		t.Fatalf("fallback not used: %q %v", got, err)
+	}
+	lsofFallback = filepath.Join(t.TempDir(), "missing")
+	if _, err := lsofBinary(); err == nil {
+		t.Fatal("missing lsof resolved")
+	}
+	if blocker := WorktreeActivityBlocker("", t.TempDir(), time.Now()); !strings.Contains(blocker, "worktree_activity=unknown") {
+		t.Fatalf("missing lsof did not fail closed: %q", blocker)
+	}
+}
+
+func TestRetireDormantWorkerLsofOffPath(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		fallback bool
+	}{{"fallback used", true}, {"neither found", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDormantFixture(t)
+			town := filepath.Dir(f.modelFile)
+			stubDir := t.TempDir()
+			if err := os.Rename(filepath.Join(town, "bin", "lsof"), filepath.Join(stubDir, "lsof")); err != nil {
+				t.Fatal(err)
+			}
+			dirs := []string{filepath.Join(town, "bin")}
+			for _, tool := range []string{"git", "python3"} {
+				p, err := exec.LookPath(tool)
+				if err != nil {
+					t.Skip(tool + " unavailable")
+				}
+				if _, err := os.Stat(filepath.Join(filepath.Dir(p), "lsof")); err == nil {
+					t.Skip("lsof shares a directory with " + tool)
+				}
+				dirs = append(dirs, filepath.Dir(p))
+			}
+			t.Setenv("PATH", strings.Join(dirs, string(os.PathListSeparator)))
+			previous := lsofFallback
+			t.Cleanup(func() { lsofFallback = previous })
+			lsofFallback = filepath.Join(stubDir, "missing")
+			if tc.fallback {
+				lsofFallback = filepath.Join(stubDir, "lsof")
+			}
+			r, err := f.manager.RetireMerged("toast", true)
+			if tc.fallback && (err != nil || r.Status != "eligible") {
+				t.Fatalf("fallback lsof not used: %+v %v", r, err)
+			}
+			if !tc.fallback && (err != nil || r.Status != "retained" || !strings.Contains(r.Reason, "worktree_activity=unknown")) {
+				t.Fatalf("missing lsof did not keep the worker: %+v %v", r, err)
+			}
+		})
+	}
+}
+
+// Review item 4: the compare-and-set covers structured columns, not only
+// the description.
+func TestMarkAgentIdleCleanDeclinesChangedStructuredField(t *testing.T) {
+	f := newDormantFixture(t)
+	id := f.manager.agentBeadID("toast")
+	agent, _, err := f.manager.agentBeads().GetAgentBead(id)
+	if err != nil || agent == nil {
+		t.Fatalf("agent: %v %v", agent, err)
+	}
+	f.model["hookColumn"] = "gt-task"
+	f.save(t)
+	marked, err := f.manager.agentBeads().MarkAgentIdleCleanIfUnchanged(id, agent)
+	if err != nil || marked {
+		t.Fatalf("CAS ignored a structured hook change: %v %v", marked, err)
+	}
+	if _, history := dormantModel(t, f); len(history) != 0 {
+		t.Fatal("declined CAS wrote the agent bead")
+	}
+	f.model["hookColumn"] = ""
+	f.save(t)
+	agent, _, _ = f.manager.agentBeads().GetAgentBead(id)
+	if marked, err := f.manager.agentBeads().MarkAgentIdleCleanIfUnchanged(id, agent); err != nil || !marked {
+		t.Fatalf("CAS on an unchanged record declined: %v %v", marked, err)
+	}
+}
+
+// The max_idle_clean probe (ignoreSession) never uses the dormant route.
+func TestInspectIdleCleanNeverTakesDormantRoute(t *testing.T) {
+	for _, state := range []string{"working", "stuck"} {
+		f := newDormantFixture(t)
+		f.fields.AgentState = state
+		f.save(t)
+		r, _, err := f.manager.InspectIdleClean("toast")
+		if err != nil || r.Status != "retained" || r.Dormant {
+			t.Fatalf("%s: idle-cap probe took the dormant route: %+v %v", state, r, err)
+		}
+	}
+}
+
+func TestRetireDormantForeignBranchKeepsBranch(t *testing.T) {
+	foreign := "polecat/other/gt-task+abc"
+	checkoutForeign := func(t *testing.T, f *retirementFixture) {
+		// Same-MR custody transfer: the source now belongs to the other worker.
+		f.fields.AgentState = "done"
+		f.fields.CleanupStatus = "clean"
+		f.model["sourceStatus"] = "in_progress"
+		f.model["sourceAssignee"] = "testrig/polecats/other"
+		retirementGit(t, f.clone, "checkout", "-q", "-b", foreign)
+		commitUnlanded(t, f, "transferred")
+	}
+	t.Run("preserved", func(t *testing.T) {
+		f := newDormantFixture(t)
+		checkoutForeign(t, f)
+		retirementGit(t, f.clone, "push", "-q", "origin", "HEAD:refs/heads/"+foreign)
+		head := retirementGit(t, f.clone, "rev-parse", "HEAD")
+		f.save(t)
+		r, err := f.manager.RetireMerged("toast", true)
+		if err != nil || r.Status != "eligible" || !r.Dormant || !r.ForeignBranch || r.SourceDisposition != "reslung:testrig/polecats/other" {
+			t.Fatalf("dry run: %+v %v", r, err)
+		}
+		r, err = f.manager.RetireMerged("toast", false)
+		assertDormantRetired(t, f, r, err)
+		if !r.ForeignBranch || r.SourceNote != "" {
+			t.Fatalf("foreign retirement: %+v", r)
+		}
+		if got := retirementGit(t, f.repo, "rev-parse", "refs/heads/"+foreign); got != head {
+			t.Fatalf("foreign branch moved or deleted: %s != %s", got, head)
+		}
+		bare := strings.TrimSpace(retirementGit(t, f.repo, "remote", "get-url", "origin"))
+		if got := retirementGit(t, bare, "rev-parse", "refs/heads/"+foreign); got != head {
+			t.Fatalf("foreign branch on origin moved or deleted: %s != %s", got, head)
+		}
+	})
+	t.Run("unpreserved", func(t *testing.T) {
+		f := newDormantFixture(t)
+		checkoutForeign(t, f)
+		f.save(t)
+		r, err := f.manager.RetireMerged("toast", false)
+		if err != nil || r.Status != "retained" || !strings.Contains(r.Reason, "branch does not belong to worker; dormant but unpreserved") {
+			t.Fatalf("unpreserved foreign branch: %+v %v", r, err)
+		}
+		retirementGit(t, f.repo, "rev-parse", "refs/heads/"+foreign)
+	})
+	t.Run("open MR on foreign branch", func(t *testing.T) {
+		f := newDormantFixture(t)
+		checkoutForeign(t, f)
+		retirementGit(t, f.clone, "push", "-q", "origin", "HEAD:refs/heads/"+foreign)
+		f.model["mrs"] = []any{map[string]any{"id": "gt-mr", "status": "blocked", "labels": []any{"gt:merge-request"},
+			"description": "branch: " + foreign + "\ntarget: main\nsource_issue: gt-task\n"}}
+		f.save(t)
+		r, err := f.manager.RetireMerged("toast", false)
+		if err != nil || r.Status != "retained" || !strings.Contains(r.Reason, "gt-mr") {
+			t.Fatalf("open foreign MR: %+v %v", r, err)
+		}
+		if _, err := os.Stat(f.clone); err != nil {
+			t.Fatal("sandbox with an open MR removed")
+		}
+	})
+}
+
+func TestReconcileDormantSetsIdleCleanWithoutTerminalSource(t *testing.T) {
+	f := newDormantFixture(t)
+	eligible, applied, reason, err := f.manager.ReconcileDormant("toast", true)
+	if err != nil || !eligible || applied || !strings.HasPrefix(reason, "dormant: ") {
+		t.Fatalf("dry run: %v %v %q %v", eligible, applied, reason, err)
+	}
+	if _, history := dormantModel(t, f); len(history) != 0 {
+		t.Fatal("dry run wrote the agent bead")
+	}
+	eligible, applied, _, err = f.manager.ReconcileDormant("toast", false)
+	if err != nil || !eligible || !applied {
+		t.Fatalf("apply: %v %v %v", eligible, applied, err)
+	}
+	description, _ := dormantModel(t, f)
+	fields := beads.ParseAgentFields(description)
+	if fields.AgentState != "idle" || fields.CleanupStatus != "clean" {
+		t.Fatalf("agent bead = %q/%q, want idle/clean", fields.AgentState, fields.CleanupStatus)
+	}
+	if _, err := os.Stat(f.clone); err != nil {
+		t.Fatal("reconcile removed the sandbox")
+	}
+}
+
+func TestReconcileDormantRefusesUnsafeWorkers(t *testing.T) {
+	for name, tc := range map[string]struct {
+		reason string
+		change func(*testing.T, *retirementFixture)
+	}{
+		"unpreserved": {"dormant but unpreserved", func(t *testing.T, f *retirementFixture) { commitUnlanded(t, f, "local only") }},
+		"process":     {"live_process_in_worktree", func(t *testing.T, f *retirementFixture) { f.model["openFile"] = f.clone }},
+		"hook":        {"hook remains set", func(t *testing.T, f *retirementFixture) { f.fields.HookBead = "gt-task" }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newDormantFixture(t)
+			tc.change(t, f)
+			f.save(t)
+			eligible, applied, reason, err := f.manager.ReconcileDormant("toast", false)
+			if err != nil || eligible || applied || !strings.Contains(reason, tc.reason) {
+				t.Fatalf("want refusal %q: %v %v %q %v", tc.reason, eligible, applied, reason, err)
+			}
+			if _, history := dormantModel(t, f); len(history) != 0 {
+				t.Fatal("refused reconcile wrote the agent bead")
+			}
+		})
+	}
+}

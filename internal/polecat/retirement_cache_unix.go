@@ -68,7 +68,11 @@ func inspectRetirementCache(parent string) (string, string, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "lsof", "-nP", "-a", "-u", strconv.Itoa(os.Getuid()), "-Fn")
+	lsof, err := lsofBinary()
+	if err != nil {
+		return "", "", fmt.Errorf("dependency cache open-file inventory unavailable: %w", err)
+	}
+	cmd := exec.CommandContext(ctx, lsof, "-nP", "-a", "-u", strconv.Itoa(os.Getuid()), "-Fn")
 	out, err := cmd.Output()
 	if err != nil {
 		return "", "", fmt.Errorf("dependency cache open-file inventory unavailable: %w", err)

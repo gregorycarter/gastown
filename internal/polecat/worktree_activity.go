@@ -52,10 +52,14 @@ func lsofProcessPaths() ([]ProcessPath, error) {
 	// -n/-P: no name lookups; -w: no warnings; -F pcfan: machine-readable
 	// pid, command, descriptor, access mode and name fields. All processes,
 	// all open files, cwd included.
-	cmd := exec.CommandContext(ctx, "lsof", "-n", "-P", "-w", "-F", "pcfan")
+	lsof, err := lsofBinary()
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, lsof, "-n", "-P", "-w", "-F", "pcfan")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err := cmd.Run()
+	err = cmd.Run()
 	if ctx.Err() != nil {
 		return nil, fmt.Errorf("lsof timed out after %s", lsofTimeout)
 	}
@@ -69,6 +73,23 @@ func lsofProcessPaths() ([]ProcessPath, error) {
 		}
 	}
 	return parseLsofFields(stdout.Bytes()), nil
+}
+
+// lsofFallback is where macOS installs lsof. The daemon's PATH has no
+// /usr/sbin, so a PATH-only lookup silently disabled every process scan run
+// from the daemon (hq-mepel8 review); tests replace it.
+var lsofFallback = "/usr/sbin/lsof"
+
+// lsofBinary resolves lsof on PATH, then at lsofFallback. Callers fail closed
+// when neither exists: an unverifiable sandbox is never reclaimable.
+func lsofBinary() (string, error) {
+	if path, err := exec.LookPath("lsof"); err == nil {
+		return path, nil
+	}
+	if info, err := os.Stat(lsofFallback); err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0 {
+		return lsofFallback, nil
+	}
+	return "", fmt.Errorf("lsof not found on PATH or at %s", lsofFallback)
 }
 
 // parseLsofFields parses `lsof -F pcfan` output: a p (and c) line per
