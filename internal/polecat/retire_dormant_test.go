@@ -559,6 +559,68 @@ func TestRetireDormantCacheDirsAnchoredAndWalked(t *testing.T) {
 	}
 }
 
+// v3.1: protected words match whole tokens split on . _ - /, not substrings.
+func TestDormantProtectedNameMatchesWholeTokens(t *testing.T) {
+	for path, want := range map[string]bool{
+		// Not protected: "secret" only inside a longer word.
+		"apps/api/kasb_sdk/api/default/kasb_secretary_bundle_upload_complete_post.py": false,
+		"apps/api/kasb_sdk/secretary.py":                                              false,
+		"apps/api/kasb_sdk/kasb_secretary_upload/client.py":                           false,
+		"Secretariat.md":                      false,
+		"credentialing_notes.md":              false,
+		"scripts/__pycache__/secret_scan.pyc": true, // token "secret"; caches exempt *.pyc separately
+		// Protected, tokens and plurals.
+		".secrets":                 true,
+		"secrets.env":              true,
+		"client_secret.json":       true,
+		"foo.secret":               true,
+		"config/Secrets/app.yaml":  true,
+		"credentials.json":         true,
+		"aws-credential-cache":     true,
+		"terraform.tfstate":        true,
+		"terraform.tfstate.backup": true,
+		// Protected by the anchored name rules.
+		".env":                     true,
+		".env.local":               true,
+		"deploy.pem":               true,
+		"tls.key":                  true,
+		"cert.p12":                 true,
+		"id_rsa":                   true,
+		"id_rsa.pub":               true,
+		"infra/prod.tfvars":        true,
+		".polecat-checkpoint.json": true,
+		// Ordinary files.
+		"apps/web/env.d.ts": false,
+		"README.md":         false,
+	} {
+		if got := dormantProtectedName(strings.Split(path, "/")); got != want {
+			t.Errorf("dormantProtectedName(%q) = %v, want %v", path, got, want)
+		}
+	}
+}
+
+// v3.1 negative test: a generated SDK with "secretary" in its names is
+// archived, not mistaken for a secret that keeps the worker.
+func TestRetireDormantSecretaryNamesNotProtected(t *testing.T) {
+	f := newDormantFixture(t)
+	excludeInRepo(t, f, "kasb_sdk/")
+	for _, rel := range []string{
+		"apps/api/kasb_sdk/api/default/kasb_secretary_bundle_upload_complete_post.py",
+		"apps/api/kasb_sdk/secretary.py",
+		"apps/api/kasb_sdk/kasb_secretary_upload/client.py",
+	} {
+		writeSandboxFile(t, f, rel, "generated")
+	}
+	r, err := f.manager.RetireMerged("toast", false)
+	assertDormantRetired(t, f, r, err)
+	if r.IgnoredArchived != "apps/api/kasb_sdk" {
+		t.Fatalf("archived = %q", r.IgnoredArchived)
+	}
+	if data, err := os.ReadFile(filepath.Join(r.Archive, "ignored", "apps/api/kasb_sdk/secretary.py")); err != nil || string(data) != "generated" {
+		t.Fatalf("secretary.py not archived: %v", err)
+	}
+}
+
 // Review item 3: lsof is found off PATH, and its absence keeps the worker.
 func TestLsofBinaryFallsBackOffPath(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())

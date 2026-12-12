@@ -780,20 +780,35 @@ func classifyDormantIgnored(clone string, entries []string, claudeMD string) (st
 	return "", plan
 }
 
+// dormantProtectedTokens are matched as whole tokens of a path component
+// split on . _ - / (case-insensitive), never as substrings (hq-mepel8 v3.1):
+// client_secret.json, .secrets and terraform.tfstate.backup match, while
+// secretary.py and kasb_secretary_bundle.py do not. Plurals are listed
+// explicitly; no other word+"s" form matches.
+var dormantProtectedTokens = map[string]bool{
+	"secret": true, "secrets": true, "credential": true, "credentials": true, "tfstate": true,
+}
+
 // dormantProtectedName is tier A by name: any path component that is a
-// resume checkpoint, an env file, Terraform state/vars, a key, or names a
-// secret or credential.
+// resume checkpoint, an env file, Terraform state/vars, a key, or has a
+// dormantProtectedTokens token (a secret or credential).
 func dormantProtectedName(parts []string) bool {
 	for _, part := range parts {
 		lower := strings.ToLower(part)
 		switch {
 		case lower == ".polecat-checkpoint.json",
 			lower == ".env", strings.HasPrefix(lower, ".env."),
-			strings.HasSuffix(lower, ".tfvars"), strings.Contains(lower, ".tfstate"),
+			strings.HasSuffix(lower, ".tfvars"),
 			strings.HasSuffix(lower, ".pem"), strings.HasSuffix(lower, ".key"),
-			strings.HasSuffix(lower, ".p12"), strings.HasPrefix(lower, "id_rsa"),
-			strings.Contains(lower, "secret"), strings.Contains(lower, "credential"):
+			strings.HasSuffix(lower, ".p12"), strings.HasPrefix(lower, "id_rsa"):
 			return true
+		}
+		for _, token := range strings.FieldsFunc(lower, func(r rune) bool {
+			return r == '.' || r == '_' || r == '-' || r == '/'
+		}) {
+			if dormantProtectedTokens[token] {
+				return true
+			}
 		}
 	}
 	return false
