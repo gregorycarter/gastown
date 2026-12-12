@@ -530,6 +530,12 @@ func TestRetireDormantCacheDirsAnchoredAndWalked(t *testing.T) {
 		{"notes in unanchored coverage", []string{"coverage/"}, nil, "pkg/coverage/notes.md", "", "pkg/coverage"},
 		{"unanchored node_modules", []string{"node_modules/"}, nil, "tools/node_modules/x.js", "", "tools/node_modules"},
 		{"nested .delivery", nil, nil, "apps/.delivery/receipt.json", "", "apps/.delivery"},
+		// v3.2 (review B1): dist/ and build/ are caches beside package.json
+		// only; beside a Python manifest they are archived, as in v2.
+		{"build beside pyproject", []string{"build/"}, []string{"pyproject.toml"}, "build/notes.md", "", "build"},
+		{"dist beside setup.py", []string{"dist/"}, []string{"apps/api/setup.py"}, "apps/api/dist/x", "", "apps/api/dist"},
+		// v3.2: the cache walk uses the same whole-token tier-A match.
+		{"credentials in .mypy_cache", []string{".mypy_cache/"}, nil, ".mypy_cache/3.12/kasb_sdk/credentials.json", "protected ignored file: .mypy_cache/3.12/kasb_sdk/credentials.json", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newDormantFixture(t)
@@ -596,6 +602,22 @@ func TestDormantProtectedNameMatchesWholeTokens(t *testing.T) {
 		if got := dormantProtectedName(strings.Split(path, "/")); got != want {
 			t.Errorf("dormantProtectedName(%q) = %v, want %v", path, got, want)
 		}
+	}
+}
+
+// v3.2: build/ beside package.json stays disposable, and a .mypy_cache entry
+// named after a kasb_secretary_* module is not a protected name.
+func TestRetireDormantDisposableCachesAfterV32(t *testing.T) {
+	f := newDormantFixture(t)
+	commitPushed(t, f, "package.json", "pyproject.toml")
+	excludeInRepo(t, f, "build/", ".mypy_cache/")
+	writeSandboxFile(t, f, "build/app.js", "x")
+	writeSandboxFile(t, f, ".mypy_cache/3.12/kasb_sdk/kasb_secretary_upload.data.json", "{}")
+	writeSandboxFile(t, f, ".mypy_cache/3.12/kasb_sdk/kasb_secretary_upload.meta.json", "{}")
+	r, err := f.manager.RetireMerged("toast", false)
+	assertDormantRetired(t, f, r, err)
+	if r.IgnoredArchived != "" {
+		t.Fatalf("disposable caches archived: %q", r.IgnoredArchived)
 	}
 }
 

@@ -108,10 +108,13 @@ var dormantToolCaches = map[string]bool{
 	".import_linter_cache": true, ".codegraph": true, ".next": true, ".turbo": true,
 }
 
-// dormantProjectCaches are generic names that are cache or build output only
-// directly beside one of dormantProjectManifests.
-var dormantProjectCaches = map[string]bool{
-	"coverage": true, "htmlcov": true, ".cache": true, "dist": true, "build": true,
+// dormantProjectCaches maps generic names to the manifests that make them
+// cache or build output when directly beside one. dist/ and build/ count only
+// beside package.json, as in v2 (hq-mepel8 v3.2): beside a Python manifest
+// they may hold hand-made files and are archived.
+var dormantProjectCaches = map[string][]string{
+	"coverage": dormantProjectManifests, "htmlcov": dormantProjectManifests, ".cache": dormantProjectManifests,
+	"dist": {"package.json"}, "build": {"package.json"},
 }
 
 var dormantProjectManifests = []string{"package.json", "pyproject.toml", "setup.py", "setup.cfg"}
@@ -835,7 +838,7 @@ func dormantDisposable(clone string, parts []string, claudeMD string) bool {
 			return true
 		}
 		if dormantToolCaches[part] || strings.HasSuffix(part, ".egg-info") ||
-			(dormantProjectCaches[part] && besideManifest(parent, dormantProjectManifests)) {
+			(dormantProjectCaches[part] != nil && besideManifest(parent, dormantProjectCaches[part])) {
 			return dormantCacheHoldsNoProtected(clone, parts, i)
 		}
 	}
