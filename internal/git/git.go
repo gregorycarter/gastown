@@ -2374,6 +2374,11 @@ func (g *Git) Rev(ref string) (string, error) {
 }
 
 // IsAncestor checks if ancestor is an ancestor of descendant.
+// MergeBase returns the best common ancestor of a and b.
+func (g *Git) MergeBase(a, b string) (string, error) {
+	return g.run("merge-base", a, b)
+}
+
 func (g *Git) IsAncestor(ancestor, descendant string) (bool, error) {
 	_, err := g.run("merge-base", "--is-ancestor", ancestor, descendant)
 	if err != nil {

@@ -1285,6 +1285,24 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 		if fetchErr := g.Fetch(fetchRemote); fetchErr != nil {
 			style.PrintWarning("could not fetch %s before contamination check: %v (proceeding with local refs)", fetchRemote, fetchErr)
 		}
+		// hq-m6r1tm: fold the daemon's auto-checkpoint commits out of the
+		// unpublished branch before the rebase, the receipt check and the push,
+		// so a push gate that refuses WIP subjects accepts it.
+		if squash, skip, squashErr := squashDoneAutoCheckpoints(g, branch, baseRef, issueID); squashErr != nil {
+			style.PrintWarning("could not squash auto-checkpoint commits (branch left as it was): %v", squashErr)
+		} else if squash.Squashed {
+			folded := make([]string, len(squash.Folded))
+			for i, sha := range squash.Folded {
+				folded[i] = shortDoneSHA(sha)
+			}
+			fmt.Printf("%s Squashed %d auto-checkpoint commit(s) %s: HEAD %s -> %s (same tree; recover with git reset --hard %s)\n",
+				style.Bold.Render("✓"), len(squash.Folded), strings.Join(folded, ","),
+				shortDoneSHA(squash.OldHead), shortDoneSHA(squash.NewHead), shortDoneSHA(squash.OldHead))
+			aheadCount, _ = g.CommitsAhead(baseRef, "HEAD")
+		} else if skip != "" {
+			style.PrintWarning("auto-checkpoint commits left unsquashed: %s", skip)
+		}
+
 		// hq-57ol36: what the rebase step did, recorded on the async preflight
 		// marker and the MR; rebaseLeasePush means a head that was already
 		// pushed was rebased, so the push below uses --force-with-lease.
