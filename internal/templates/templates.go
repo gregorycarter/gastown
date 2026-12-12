@@ -227,6 +227,14 @@ func CreateMayorCLAUDEmd(mayorDir, townRoot, townName, mayorSession, deaconSessi
 // to call `gt done` otherwise.
 const PolecatLifecycleMarker = "IDLE POLECAT HERESY"
 
+// RenderPolecatCLAUDEmd is the exact content CreatePolecatCLAUDEmd writes to
+// a worktree without a CLAUDE.md. Dormant retirement (hq-mepel8) discards an
+// ignored root CLAUDE.md only when it is byte-for-byte this content.
+func RenderPolecatCLAUDEmd(rigName, polecatName string) string {
+	content := strings.ReplaceAll(polecatCLAUDEmd, "{{rig}}", rigName)
+	return strings.ReplaceAll(content, "{{name}}", polecatName)
+}
+
 // CreatePolecatCLAUDEmd writes the polecat CLAUDE.md template to the worktree.
 // This is the primary mechanism for polecats to learn about `gt done` and other
 // lifecycle commands — the file persists across compaction and session restarts.
@@ -245,9 +253,7 @@ func CreatePolecatCLAUDEmd(worktreePath, rigName, polecatName string) (bool, err
 	claudeLocalPath := filepath.Join(worktreePath, "CLAUDE.local.md")
 
 	// Render the polecat template with rig/name substitutions
-	content := polecatCLAUDEmd
-	content = strings.ReplaceAll(content, "{{rig}}", rigName)
-	content = strings.ReplaceAll(content, "{{name}}", polecatName)
+	content := RenderPolecatCLAUDEmd(rigName, polecatName)
 
 	// Check if lifecycle instructions are already present in either file.
 	for _, path := range []string{claudePath, claudeLocalPath} {

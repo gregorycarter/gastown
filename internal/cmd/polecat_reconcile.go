@@ -425,6 +425,8 @@ func runPolecatReconcile(cmd *cobra.Command, args []string) error {
 				fmt.Sprintf("dormant agent_state/cleanup_status write declined: %s %v", reason, orNil(dormantErr)))
 			return emitReconcileReport(report)
 		}
+		// The applied evidence names the tier-C archive written before the CAS.
+		report.Dormant = reason
 		report.Applied = append(report.Applied, "set agent_state=idle cleanup_status=clean (dormant, compare-and-set)")
 		return emitReconcileReport(report)
 	}

@@ -17,7 +17,9 @@ import (
 
 	"github.com/steveyegge/gastown/internal/beads"
 	"github.com/steveyegge/gastown/internal/git"
+	"github.com/steveyegge/gastown/internal/lock"
 	"github.com/steveyegge/gastown/internal/session"
+	"github.com/steveyegge/gastown/internal/templates"
 )
 
 // Retirement removes only a dormant, completed sandbox. Product/MR/molecule
@@ -94,21 +96,43 @@ const (
 //	C. anything else is copied into the retirement archive first, within
 //	   dormantArchiveMaxBytes/Files; over the cap the worker is kept.
 //
-// Cache directories are not walked: everything under them is disposable.
-var dormantCacheDirs = map[string]bool{
-	"node_modules": true, ".venv": true, "__pycache__": true, ".pytest_cache": true,
-	".ruff_cache": true, ".mypy_cache": true, "coverage": true, "htmlcov": true,
-	".cache": true, ".import_linter_cache": true, ".codegraph": true, ".next": true,
-	".turbo": true,
-	// .delivery is moved into the archive by retireSandboxFiles, not deleted.
-	".delivery": true,
+// Tier B cache directories (hq-mepel8 v3): a tool cache with a distinctive
+// name counts wherever it sits; a generic name (dormantProjectCaches) only
+// directly beside a project manifest. Both are walked first, and a tier-A
+// name inside one (compiled *.pyc files aside) keeps the worker. Installed
+// dependencies (dormantDependencyDirs) count only directly beside the
+// manifest they are installed from and are not walked: third-party packages
+// routinely carry tier-A names (certifi's cacert.pem). Anything else is C.
+var dormantToolCaches = map[string]bool{
+	"__pycache__": true, ".pytest_cache": true, ".ruff_cache": true, ".mypy_cache": true,
+	".import_linter_cache": true, ".codegraph": true, ".next": true, ".turbo": true,
+}
+
+// dormantProjectCaches are generic names that are cache or build output only
+// directly beside one of dormantProjectManifests.
+var dormantProjectCaches = map[string]bool{
+	"coverage": true, "htmlcov": true, ".cache": true, "dist": true, "build": true,
+}
+
+var dormantProjectManifests = []string{"package.json", "pyproject.toml", "setup.py", "setup.cfg"}
+
+// dormantDependencyDirs maps an installed-dependency directory to the
+// manifests it may be installed from.
+var dormantDependencyDirs = map[string][]string{
+	"node_modules": {"package.json"},
+	".venv":        {"pyproject.toml", "uv.lock", "requirements.txt", "setup.py", "setup.cfg", "Pipfile", "poetry.lock"},
 }
 
 // dormantGtOwned maps a worktree-root directory gt writes to the only files it
-// may contain to count as disposable; anything else in it is archived.
-var dormantGtOwned = map[string]map[string]bool{
-	".beads":   {"redirect": true},
-	".runtime": {"agent.lock": true, "agent.lock.flock": true, "session_id": true},
+// may contain to count as disposable, each with a check that the content is
+// what gt writes there (hq-mepel8 v3); anything else makes the directory C.
+var dormantGtOwned = map[string]map[string]func([]byte) bool{
+	".beads": {"redirect": gtRedirectContent},
+	".runtime": {
+		"agent.lock":       gtAgentLockContent,
+		"agent.lock.flock": func(b []byte) bool { return len(b) == 0 },
+		"session_id":       gtSessionIDContent,
+	},
 }
 
 const (
@@ -483,24 +507,26 @@ type dormantFacts struct {
 // without a branch-local stash; (e) HEAD on the target or contained in a
 // branch verified live on origin; (f) last activity older than 2h. Any
 // unknown fact keeps the worker. On success reason is evidence.
-func (m *Manager) dormantRetirable(name string, agent *beads.Issue, fields *beads.AgentFields) (bool, string) {
+// The tier-C ignored paths are returned for archiving before any write.
+func (m *Manager) dormantRetirable(name string, agent *beads.Issue, fields *beads.AgentFields) (bool, string, dormantIgnoredPlan) {
+	var none dormantIgnoredPlan
 	if agent == nil || fields == nil {
-		return false, "agent identity unavailable"
+		return false, "agent identity unavailable", none
 	}
 	if blocker, err := m.retirementWorkBlocker(name, fields); err != nil {
-		return false, "dormant work lookup failed: " + err.Error()
+		return false, "dormant work lookup failed: " + err.Error(), none
 	} else if blocker != "" {
-		return false, blocker
+		return false, blocker, none
 	}
 	blocker, facts := m.dormantSandboxBlocker(name, agent, fields, true)
 	if blocker != "" {
-		return false, blocker
+		return false, blocker, none
 	}
 	branch, source := strings.TrimSpace(fields.Branch), strings.TrimSpace(fields.LastSourceIssue)
 	if _, err := os.Lstat(m.clonePath(name)); err == nil {
 		current, err := git.NewGit(m.clonePath(name)).CurrentBranch()
 		if err != nil {
-			return false, "dormant branch unknown: " + err.Error()
+			return false, "dormant branch unknown: " + err.Error(), none
 		}
 		branch = current
 	}
@@ -508,13 +534,13 @@ func (m *Manager) dormantRetirable(name string, agent *beads.Issue, fields *bead
 		source = meta.Issue
 	}
 	if blocker := PendingMRBlocker(m.beads, name, branch, source); blocker != "" {
-		return false, blocker
+		return false, blocker, none
 	}
 	reason := "dormant: last_activity=" + facts.last.UTC().Format(time.RFC3339)
 	if facts.preservedBy != "" {
 		reason += " preserved_by=" + facts.preservedBy + " " + facts.remoteRef
 	}
-	return true, reason
+	return true, reason, facts.ignored
 }
 
 // dormantSandboxBlocker checks the session, checkout and activity parts of
@@ -564,7 +590,7 @@ func (m *Manager) dormantSandboxBlocker(name string, agent *beads.Issue, fields 
 	clone := m.clonePath(name)
 	if _, err := os.Lstat(clone); err == nil {
 		g := git.NewGit(clone)
-		blocker, plan := dormantCheckoutBlocker(g, clone)
+		blocker, plan := dormantCheckoutBlocker(g, clone, templates.RenderPolecatCLAUDEmd(filepath.Base(m.rig.Path), name))
 		if blocker != "" {
 			return blocker, facts
 		}
@@ -681,7 +707,7 @@ func retirementCommitExists(clone, sha string) bool {
 // untracked change (no runtime-path exclusions), no branch-local stash may
 // exist, and every ignored path must pass classifyDormantIgnored. It returns
 // the ignored paths to archive before removal.
-func dormantCheckoutBlocker(g *git.Git, clone string) (string, dormantIgnoredPlan) {
+func dormantCheckoutBlocker(g *git.Git, clone, claudeMD string) (string, dormantIgnoredPlan) {
 	var plan dormantIgnoredPlan
 	// --ignored=matching lists an ignored directory only when the directory
 	// itself matches a pattern (node_modules/), and otherwise each ignored
@@ -711,7 +737,7 @@ func dormantCheckoutBlocker(g *git.Git, clone string) (string, dormantIgnoredPla
 	if stashes > 0 {
 		return fmt.Sprintf("dormant but dirty: %d stash entries", stashes), plan
 	}
-	return classifyDormantIgnored(clone, ignored)
+	return classifyDormantIgnored(clone, ignored, claudeMD)
 }
 
 // dormantIgnoredPlan is the tier-C part of a dormant sandbox's ignored files.
@@ -722,9 +748,9 @@ type dormantIgnoredPlan struct {
 }
 
 // classifyDormantIgnored sorts the ignored paths git reported into the three
-// tiers documented at dormantCacheDirs. Any tier-A hit, or a tier-C set over
+// tiers documented at dormantToolCaches. Any tier-A hit, or a tier-C set over
 // the archive cap, returns a blocker.
-func classifyDormantIgnored(clone string, entries []string) (string, dormantIgnoredPlan) {
+func classifyDormantIgnored(clone string, entries []string, claudeMD string) (string, dormantIgnoredPlan) {
 	var plan dormantIgnoredPlan
 	for _, entry := range entries {
 		entry = strings.TrimSpace(entry)
@@ -740,7 +766,7 @@ func classifyDormantIgnored(clone string, entries []string) (string, dormantIgno
 		if protected := dormantProtectedName(parts); protected {
 			return "dormant but holds protected ignored file: " + rel, plan
 		}
-		if dormantDisposable(clone, parts) {
+		if dormantDisposable(clone, parts, claudeMD) {
 			continue
 		}
 		if why := walkDormantArchive(clone, rel, &plan); why != "" {
@@ -773,23 +799,29 @@ func dormantProtectedName(parts []string) bool {
 	return false
 }
 
-// dormantDisposable is tier B: cache directories (and *.pyc, *.egg-info,
-// dist/build beside a package.json), gt-owned root directories holding only
-// the files gt writes, and an ignored root CLAUDE.md/AGENTS.md file.
-func dormantDisposable(clone string, parts []string) bool {
+// dormantDisposable is tier B: loose *.pyc files, the root .delivery (moved
+// into the archive by retireSandboxFiles), cache and dependency directories
+// as described at dormantToolCaches, gt-owned root directories holding only
+// files with gt's contents, and an ignored root CLAUDE.md that is exactly the
+// polecat template gt renders (claudeMD).
+func dormantDisposable(clone string, parts []string, claudeMD string) bool {
 	last := parts[len(parts)-1]
 	if strings.HasSuffix(last, ".pyc") {
 		return true
 	}
+	if parts[0] == ".delivery" {
+		return true
+	}
+	// The first anchored cache component decides; an unanchored one is
+	// ordinary content (pkg/coverage/ beside no manifest).
 	for i, part := range parts {
-		if dormantCacheDirs[part] || strings.HasSuffix(part, ".egg-info") {
+		parent := filepath.Join(append([]string{clone}, parts[:i]...)...)
+		if manifests, ok := dormantDependencyDirs[part]; ok && besideManifest(parent, manifests) {
 			return true
 		}
-		if part == "dist" || part == "build" {
-			pkg := filepath.Join(append([]string{clone}, append(parts[:i:i], "package.json")...)...)
-			if info, err := os.Lstat(pkg); err == nil && info.Mode().IsRegular() {
-				return true
-			}
+		if dormantToolCaches[part] || strings.HasSuffix(part, ".egg-info") ||
+			(dormantProjectCaches[part] && besideManifest(parent, dormantProjectManifests)) {
+			return dormantCacheHoldsNoProtected(clone, parts, i)
 		}
 	}
 	root := parts[0]
@@ -799,17 +831,96 @@ func dormantDisposable(clone string, parts []string) bool {
 			return false
 		}
 		for _, e := range entries {
-			if !allowed[e.Name()] || !e.Type().IsRegular() {
+			check := allowed[e.Name()]
+			if check == nil || !e.Type().IsRegular() {
+				return false
+			}
+			data, ok := readSmallRegular(filepath.Join(clone, root, e.Name()))
+			if !ok || !check(data) {
 				return false
 			}
 		}
 		return true
 	}
-	if len(parts) == 1 && (root == "CLAUDE.md" || root == "AGENTS.md") {
-		info, err := os.Lstat(filepath.Join(clone, root))
-		return err == nil && info.Mode().IsRegular()
+	if len(parts) == 1 && root == "CLAUDE.md" && claudeMD != "" {
+		data, ok := readSmallRegular(filepath.Join(clone, root))
+		return ok && string(data) == claudeMD
 	}
 	return false
+}
+
+// besideManifest reports whether dir directly holds one of manifests as a
+// regular file. A dormant checkout has no untracked files, so it is tracked.
+func besideManifest(dir string, manifests []string) bool {
+	for _, name := range manifests {
+		if info, err := os.Lstat(filepath.Join(dir, name)); err == nil && info.Mode().IsRegular() {
+			return true
+		}
+	}
+	return false
+}
+
+// dormantCacheHoldsNoProtected walks the ignored entry parts (at or below the
+// cache directory parts[cache]) and reports false on any tier-A name below
+// the cache directory, other than a compiled *.pyc, or on any walk error.
+func dormantCacheHoldsNoProtected(clone string, parts []string, cache int) bool {
+	err := filepath.WalkDir(filepath.Join(clone, filepath.Join(parts...)), func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(clone, p)
+		if err != nil {
+			return err
+		}
+		below := strings.Split(filepath.ToSlash(rel), "/")[cache+1:]
+		if len(below) == 0 || (!d.IsDir() && strings.HasSuffix(d.Name(), ".pyc")) {
+			return nil
+		}
+		if dormantProtectedName(below) {
+			return fmt.Errorf("protected name in cache: %s", rel)
+		}
+		return nil
+	})
+	return err == nil
+}
+
+// readSmallRegular reads a regular file of at most 64 KiB.
+func readSmallRegular(path string) ([]byte, bool) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 64<<10 {
+		return nil, false
+	}
+	data, err := os.ReadFile(path)
+	return data, err == nil
+}
+
+// gtRedirectPattern is what beads.SetupRedirect writes: one path, relative
+// or absolute, ending in .beads, and a newline.
+var gtRedirectPattern = regexp.MustCompile(`^/?([A-Za-z0-9_.-]+/)*\.beads\n?$`)
+
+func gtRedirectContent(b []byte) bool { return gtRedirectPattern.Match(b) }
+
+// gtAgentLockContent is a lock.LockInfo JSON object and nothing else.
+func gtAgentLockContent(b []byte) bool {
+	dec := json.NewDecoder(strings.NewReader(string(b)))
+	dec.DisallowUnknownFields()
+	var info lock.LockInfo
+	if err := dec.Decode(&info); err != nil || info.PID <= 0 {
+		return false
+	}
+	_, err := dec.Token()
+	return err == io.EOF
+}
+
+// gtSessionIDContent is what gt prime's persistSessionID writes: a session
+// ID line and an RFC 3339 timestamp line.
+func gtSessionIDContent(b []byte) bool {
+	lines := strings.Split(string(b), "\n")
+	if len(lines) != 3 || lines[2] != "" || lines[0] == "" || len(lines[0]) > 256 || strings.ContainsAny(lines[0], " \t\r") {
+		return false
+	}
+	_, err := time.Parse(time.RFC3339, lines[1])
+	return err == nil
 }
 
 // walkDormantArchive checks one tier-C path for tier-A content (protected
@@ -909,6 +1020,19 @@ var retireCopyIgnored = func(clone, dst string, paths []string) error {
 	return nil
 }
 
+// archiveDormantIgnored copies the tier-C paths (newline-separated) into
+// archive/ignored. On failure only the partial copy is removed.
+func archiveDormantIgnored(clone, archive, paths string) error {
+	saved := filepath.Join(archive, "ignored")
+	if err := retireCopyIgnored(clone, saved, strings.Split(paths, "\n")); err != nil {
+		if rmErr := removeCopiedEvidence(saved); rmErr != nil {
+			return fmt.Errorf("archiving ignored files failed: %v; partial copy %s not removed: %v; sandbox retained", err, saved, rmErr)
+		}
+		return fmt.Errorf("archiving ignored files failed: %v; sandbox retained", err)
+	}
+	return nil
+}
+
 func orUnknown(s string) string {
 	if strings.TrimSpace(s) == "" {
 		return "<unknown>"
@@ -958,6 +1082,11 @@ func unixSeconds(s string) time.Time {
 // lifecycle lock and, unless dryRun, compare-and-sets agent_state=idle and
 // cleanup_status=clean against the exact bead it evaluated. It never removes
 // anything and does not require a terminal source issue.
+//
+// hq-mepel8 v3: idle/clean sends the next retirement down the non-dormant
+// route, which deletes ignored files without archiving them. So the tier-C
+// ignored files are first copied into a retirement archive (suffix
+// -reconcile); a failed copy writes nothing to the bead.
 func (m *Manager) ReconcileDormant(name string, dryRun bool) (eligible, applied bool, reason string, err error) {
 	if !retirementName.MatchString(name) {
 		return false, false, "invalid worker name", nil
@@ -980,9 +1109,25 @@ func (m *Manager) ReconcileDormant(name string, dryRun bool) (eligible, applied 
 		// stuck/awaiting-gate/paused protect from cleanup (ProtectsFromCleanup).
 		return false, false, "agent_state=" + orUnknown(fields.AgentState), nil
 	}
-	ok, reason := m.dormantRetirable(name, agent, fields)
+	ok, reason, plan := m.dormantRetirable(name, agent, fields)
 	if !ok || dryRun {
 		return ok, false, reason, nil
+	}
+	if len(plan.archive) > 0 {
+		archive := filepath.Join(m.rig.Path, ".runtime", "polecat-retirements", name, time.Now().UTC().Format("20060102T150405.000000000Z")+"-reconcile")
+		if err := os.MkdirAll(archive, 0700); err != nil {
+			return true, false, reason, err
+		}
+		paths := strings.Join(plan.archive, "\n")
+		if err := archiveDormantIgnored(m.clonePath(name), archive, paths); err != nil {
+			return true, false, reason, err
+		}
+		reason += " ignored_archive=" + filepath.Join(archive, "ignored")
+		evidence := Retirement{Rig: m.rig.Name, Worker: name, Status: "reconciled", Reason: reason, Archive: archive,
+			Dormant: true, IgnoredArchived: paths, IgnoredArchivedBytes: plan.bytes}
+		if err := writeRetirementEvidence(archive, evidence, agent); err != nil {
+			return true, false, reason, err
+		}
 	}
 	marked, err := m.agentBeads().MarkAgentIdleCleanIfUnchanged(m.agentBeadID(name), agent)
 	if err != nil {
@@ -1054,17 +1199,6 @@ func (m *Manager) RetireMerged(name string, dryRun bool) (Retirement, error) {
 	if fresh != r || latest == nil || agent.Description != latest.Description {
 		return r, fmt.Errorf("retirement facts changed; preserving sandbox")
 	}
-	if r.Dormant {
-		// hq-mepel8: compare-and-set idle/clean against the exact bead the
-		// predicate evaluated, under the agent-bead lock, before any removal.
-		marked, err := m.agentBeads().MarkAgentIdleCleanIfUnchanged(m.agentBeadID(name), latest)
-		if err != nil {
-			return r, err
-		}
-		if !marked {
-			return r, fmt.Errorf("agent bead changed; preserving dormant sandbox")
-		}
-	}
 	// hq-tlcp6f: stop the compose stacks this polecat started before its
 	// sandbox is archived, so no running stack writes into bind mounts
 	// mid-copy. Best effort; a docker failure never blocks retirement.
@@ -1089,12 +1223,24 @@ func (m *Manager) RetireMerged(name string, dryRun bool) (Retirement, error) {
 	if r.IgnoredArchived != "" {
 		// hq-mepel8 tier C: copy before the forced removal deletes them. A
 		// failed copy keeps the sandbox; only the partial copy is removed.
-		saved := filepath.Join(archive, "ignored")
-		if err := retireCopyIgnored(m.clonePath(name), saved, strings.Split(r.IgnoredArchived, "\n")); err != nil {
-			if rmErr := removeCopiedEvidence(saved); rmErr != nil {
-				return r, fmt.Errorf("archiving ignored files failed: %v; partial copy %s not removed: %v; sandbox retained", err, saved, rmErr)
-			}
-			return r, fmt.Errorf("archiving ignored files failed: %v; sandbox retained", err)
+		if err := archiveDormantIgnored(m.clonePath(name), archive, r.IgnoredArchived); err != nil {
+			return r, err
+		}
+	}
+	if r.Dormant {
+		// hq-mepel8: compare-and-set idle/clean against the exact bead the
+		// predicate evaluated, under the agent-bead lock, before any removal.
+		// v3: only after tier C is archived. idle/clean sends later runs down
+		// the non-dormant route, which never archives ignored files, so a
+		// failed copy must leave the bead exactly as the predicate found it.
+		// (The compose stop above precedes the copy so no stack writes into
+		// bind mounts mid-copy; it is best effort and removes nothing.)
+		marked, err := m.agentBeads().MarkAgentIdleCleanIfUnchanged(m.agentBeadID(name), latest)
+		if err != nil {
+			return r, err
+		}
+		if !marked {
+			return r, fmt.Errorf("agent bead changed; preserving dormant sandbox")
 		}
 	}
 	if r.Empty {
