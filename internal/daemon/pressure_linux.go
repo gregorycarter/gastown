@@ -7,8 +7,8 @@ import (
 )
 
 // loadAverage5Sysctl is a no-op on Linux — /proc/loadavg is used directly.
-func loadAverage5Sysctl() float64 {
-	return 0
+func loadAverage5Sysctl() (float64, bool) {
+	return 0, false
 }
 
 // availableMemoryGB returns available memory in GB on Linux.

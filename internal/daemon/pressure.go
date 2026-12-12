@@ -149,8 +149,9 @@ func (d *Daemon) checkPressure(kind string) PressureResult {
 	}
 
 	var load5 float64
+	loadOK := true
 	if cpuThreshold > 0 {
-		load5 = loadAverage5()
+		load5, loadOK = loadAverage5()
 	}
 	var memGB float64
 	if memThreshold > 0 {
@@ -173,9 +174,34 @@ func (d *Daemon) checkPressure(kind string) PressureResult {
 		activeSessions,
 	)
 	if cpuThreshold > 0 {
+		result, nextCPUDeferred = failClosedOnUnreadableLoad(result, nextCPUDeferred, loadOK)
+		if loadOK == d.pressureLoadUnavailable {
+			if loadOK {
+				d.logger.Printf("CPU pressure: load average readable again (load5=%.1f)", load5)
+			} else {
+				d.logger.Printf("WARNING: CPU pressure: load average unreadable; deferring heavy dispatch until it can be read (the pressure floor still applies)")
+			}
+			d.pressureLoadUnavailable = !loadOK
+		}
 		d.pressureCPUDeferred = nextCPUDeferred
 	}
 	return result
+}
+
+// failClosedOnUnreadableLoad treats an unreadable load average as CPU
+// pressure. Reading it as 0 silently turned the gate off for a day on a host
+// at 10-15 load per core (hq-xkareq). A memory or session-cap reason already
+// set is kept; the minimum-working floor still lets work start.
+func failClosedOnUnreadableLoad(result PressureResult, deferred, loadOK bool) (PressureResult, bool) {
+	if loadOK {
+		return result, deferred
+	}
+	if result.OK || result.CPUOnly {
+		result.OK = false
+		result.CPUOnly = true
+		result.Reason = "cpu pressure: load average unavailable (fail-closed)"
+	}
+	return result, true
 }
 
 // countAgentSessions counts active tmux sessions that belong to Gas Town agents.
@@ -217,13 +243,13 @@ func isAgentSession(name string) bool {
 	return false
 }
 
-// loadAverage5 returns the 5-minute load average.
-// Falls back to 0 if unavailable (effectively disabling the check).
+// loadAverage5 returns the 5-minute load average. ok is false when it cannot
+// be read; the caller must not read that as "no load" (hq-xkareq).
 //
 // Load-5 rather than load-1: host load here is dominated by CI trains that run
 // for ~20 minutes, and the 1-minute average swings far enough inside one train
 // to flip the gate repeatedly. Load-5 is a free, well-understood smoother.
-func loadAverage5() float64 {
+func loadAverage5() (float64, bool) {
 	data, err := os.ReadFile("/proc/loadavg")
 	if err != nil {
 		// macOS: use sysctl
@@ -231,8 +257,12 @@ func loadAverage5() float64 {
 	}
 	// /proc/loadavg: "<load1> <load5> <load15> ..."
 	var load1, load5 float64
-	if n, _ := fmt.Sscanf(string(data), "%f %f", &load1, &load5); n < 2 {
-		return load1
+	n, _ := fmt.Sscanf(string(data), "%f %f", &load1, &load5)
+	switch {
+	case n >= 2:
+		return load5, true
+	case n == 1:
+		return load1, true
 	}
-	return load5
+	return 0, false
 }

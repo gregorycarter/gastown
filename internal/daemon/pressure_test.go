@@ -27,7 +27,7 @@ func TestIsAgentSession(t *testing.T) {
 }
 
 func TestLoadAverage5_DoesNotPanic(t *testing.T) {
-	load := loadAverage5()
+	load, _ := loadAverage5()
 	if load < 0 {
 		t.Errorf("load average should be >= 0, got %f", load)
 	}
@@ -117,5 +117,22 @@ func TestEvaluatePressureCPUOnlyVsMemoryAndSessionCap(t *testing.T) {
 	res, deferred = evaluatePressure(true, 3.0, 0.8, 10.0, 10, 8.0, 32.0, 18, 10)
 	if !res.OK || res.CPUOnly || deferred {
 		t.Fatalf("healthy case: got OK=%v CPUOnly=%v deferred=%v, want true/false/false", res.OK, res.CPUOnly, deferred)
+	}
+}
+
+// hq-xkareq: an unreadable load average must defer heavy dispatch, never read
+// as "no load".
+func TestFailClosedOnUnreadableLoad(t *testing.T) {
+	ok := PressureResult{OK: true}
+	got, deferred := failClosedOnUnreadableLoad(ok, false, false)
+	if got.OK || !got.CPUOnly || !deferred || got.Reason == "" {
+		t.Fatalf("unreadable load must defer as CPU-only pressure: %+v deferred=%v", got, deferred)
+	}
+	mem := PressureResult{OK: false, Reason: "memory pressure: 1.0GB available, minimum 8.0GB"}
+	if got, _ := failClosedOnUnreadableLoad(mem, false, false); got.Reason != mem.Reason || got.CPUOnly {
+		t.Fatalf("memory reason must be kept: %+v", got)
+	}
+	if got, deferred := failClosedOnUnreadableLoad(ok, false, true); !got.OK || deferred {
+		t.Fatalf("readable load must pass through unchanged: %+v %v", got, deferred)
 	}
 }

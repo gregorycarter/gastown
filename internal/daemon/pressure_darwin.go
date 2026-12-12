@@ -8,26 +8,34 @@ import (
 	"github.com/steveyegge/gastown/internal/util"
 )
 
+// sysctlPaths are tried in order. The absolute path comes first: a daemon
+// started from a shell whose PATH lacks /usr/sbin (as on 11 Dec, hq-xkareq)
+// cannot resolve a bare "sysctl", and that silently disabled the CPU gate.
+var sysctlPaths = []string{"/usr/sbin/sysctl", "sysctl"}
+
 // loadAverage5Sysctl returns the 5-minute load average via sysctl on macOS.
-func loadAverage5Sysctl() float64 {
-	cmd := exec.Command("sysctl", "-n", "vm.loadavg")
-	util.SetDetachedProcessGroup(cmd)
-	out, err := cmd.Output()
-	if err != nil {
-		return 0
+// ok is false when no sysctl could be run or its output was unreadable.
+func loadAverage5Sysctl() (float64, bool) {
+	for _, path := range sysctlPaths {
+		cmd := exec.Command(path, "-n", "vm.loadavg")
+		util.SetDetachedProcessGroup(cmd)
+		out, err := cmd.Output()
+		if err != nil {
+			continue
+		}
+		// Output format: "{ 1.23 4.56 7.89 }" — field 1 is the 5-minute average.
+		s := strings.Trim(strings.TrimSpace(string(out)), "{ }")
+		fields := strings.Fields(s)
+		if len(fields) < 2 {
+			continue
+		}
+		v, err := strconv.ParseFloat(fields[1], 64)
+		if err != nil {
+			continue
+		}
+		return v, true
 	}
-	// Output format: "{ 1.23 4.56 7.89 }" — field 1 is the 5-minute average.
-	s := strings.TrimSpace(string(out))
-	s = strings.Trim(s, "{ }")
-	fields := strings.Fields(s)
-	if len(fields) < 2 {
-		return 0
-	}
-	v, err := strconv.ParseFloat(fields[1], 64)
-	if err != nil {
-		return 0
-	}
-	return v
+	return 0, false
 }
 
 // availableMemoryGB returns approximate available memory in GB on macOS.

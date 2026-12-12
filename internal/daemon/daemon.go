@@ -101,6 +101,9 @@ type Daemon struct {
 	// threshold * pressure_cpu_exit_ratio.
 	// Only accessed from the heartbeat goroutine - no sync needed.
 	pressureCPUDeferred bool
+	// pressureLoadUnavailable records that the load average could not be read
+	// at the last check, so the transition is logged once (hq-xkareq).
+	pressureLoadUnavailable bool
 
 	// rigHeadWarned throttles the rig-checkout drift warning to once per hour
 	// per rig. Only accessed from the heartbeat goroutine - no sync needed.
