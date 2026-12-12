@@ -112,7 +112,9 @@ gt done (unslung, respec-abandoned, crashed): no session, no session
 heartbeat in 30m and no live process or async preflight in the sandbox; no
 hook, push/MR failure or active assigned work; active_mr and branch/source
 MRs empty or terminal; an empty git status (tracked and untracked), no
-stash, and no ignored files outside a build-cache allowlist; HEAD contained
+stash, no protected ignored file (checkpoint, env file, key, credential,
+symlink out of the worktree) and other non-cache ignored files within the
+retirement archive cap (50 MiB, 5,000 files); HEAD contained
 in a branch that ls-remote shows live on origin; last activity older than
 2h. stuck/paused workers never qualify. Every
 other precondition still applies. agent_state=idle and cleanup_status=clean
