@@ -909,6 +909,11 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 			if len(workStatus.UnmergedFiles) > 0 {
 				return fmt.Errorf("cannot auto-save unmerged conflicts: %s\nResolve conflicts first, or use --status DEFERRED to exit without completing", strings.Join(workStatus.UnmergedFiles, ", "))
 			}
+			// hq-6e5b6k: a worktree whose HEAD moved underneath it holds the OLD
+			// tree; auto-saving it would commit a revert of the branch. Fail closed.
+			if reason := git.StaleIndexReason(cwd); reason != "" {
+				return fmt.Errorf("refusing to auto-save: %s\nCommitting this worktree would revert the branch to an older tree.\nRecover: %s", reason, git.StaleIndexRecoveryHint(cwd))
+			}
 
 			fmt.Printf("\n%s Uncommitted changes detected — auto-saving to prevent work loss\n", style.Bold.Render("⚠"))
 			fmt.Printf("  Files: %s\n\n", workStatus.String())

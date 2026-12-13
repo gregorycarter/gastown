@@ -147,6 +147,14 @@ func (d *Daemon) checkpointWorktree(workDir, rigName, polecatName string) bool {
 		return false
 	}
 
+	// Never checkpoint a worktree whose HEAD moved underneath it: staging the
+	// old tree on top of the new HEAD commits a revert of everything the
+	// branch gained (hq-6e5b6k).
+	if reason := gtgit.StaleIndexReason(workDir); reason != "" {
+		d.logger.Printf("checkpoint_dog: REFUSING %s/%s: %s; %s", rigName, polecatName, reason, gtgit.StaleIndexRecoveryHint(workDir))
+		return false
+	}
+
 	// Stage everything
 	if _, err := runGitCmd(workDir, "add", "-A"); err != nil {
 		d.logger.Printf("checkpoint_dog: git add -A failed in %s/%s: %v", rigName, polecatName, err)

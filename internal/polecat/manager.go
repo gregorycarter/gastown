@@ -810,12 +810,18 @@ func (m *Manager) addWithOptionsLocked(name string, opts AddOptions, polecatDir 
 
 	if opts.ResumeBranch != "" {
 		// Resume an existing branch (gh#3602). Make sure we have the latest tip
-		// for the named branch, then attach the worktree directly. WorktreeAddExistingForce
-		// handles the case where another worktree previously had this branch checked out.
+		// for the named branch, then attach the worktree directly. Any other
+		// worktree still on the branch is detached first (hq-6e5b6k): two
+		// worktrees on one shared ref let this worker's rebase move the other's
+		// HEAD under its stale index.
 		if err := repoGit.FetchBranch("origin", opts.ResumeBranch); err != nil {
 			style.PrintWarning("could not fetch resume branch %s: %v", opts.ResumeBranch, err)
 		}
-		if err := repoGit.WorktreeAddExistingForce(clonePath, opts.ResumeBranch); err != nil {
+		if err := releaseResumeBranch(repoGit, opts.ResumeBranch, clonePath); err != nil {
+			cleanupOnError()
+			return nil, err
+		}
+		if err := repoGit.WorktreeAddExisting(clonePath, opts.ResumeBranch); err != nil {
 			cleanupOnError()
 			return nil, fmt.Errorf("creating worktree on existing branch %s: %w", opts.ResumeBranch, err)
 		}
@@ -1008,13 +1014,17 @@ func (m *Manager) AddWithOptions(name string, opts AddOptions) (_ *Polecat, retE
 
 	if opts.ResumeBranch != "" {
 		// Resume an existing branch (gh#3602): attach the worktree directly to the
-		// named branch. WorktreeAddExistingForce tolerates the branch being checked
-		// out elsewhere (stale worktree), and the explicit fetch ensures we have
+		// named branch. A worktree still holding the branch is detached first
+		// rather than shared (hq-6e5b6k), and the explicit fetch ensures we have
 		// the latest tip before checkout.
 		if err := repoGit.FetchBranch("origin", opts.ResumeBranch); err != nil {
 			style.PrintWarning("could not fetch resume branch %s: %v", opts.ResumeBranch, err)
 		}
-		if err := repoGit.WorktreeAddExistingForce(clonePath, opts.ResumeBranch); err != nil {
+		if err := releaseResumeBranch(repoGit, opts.ResumeBranch, clonePath); err != nil {
+			cleanupOnError()
+			return nil, err
+		}
+		if err := repoGit.WorktreeAddExisting(clonePath, opts.ResumeBranch); err != nil {
 			cleanupOnError()
 			return nil, fmt.Errorf("creating worktree on existing branch %s: %w", opts.ResumeBranch, err)
 		}
@@ -1802,7 +1812,10 @@ func (m *Manager) RepairWorktreeWithOptions(name string, force bool, opts AddOpt
 		if err := repoGit.FetchBranch("origin", opts.ResumeBranch); err != nil {
 			style.PrintWarning("could not fetch resume branch %s: %v", opts.ResumeBranch, err)
 		}
-		if err := repoGit.WorktreeAddExistingForce(tmpClonePath, opts.ResumeBranch); err != nil {
+		if err := releaseResumeBranch(repoGit, opts.ResumeBranch, tmpClonePath); err != nil {
+			return nil, err
+		}
+		if err := repoGit.WorktreeAddExisting(tmpClonePath, opts.ResumeBranch); err != nil {
 			return nil, fmt.Errorf("creating fresh worktree on existing branch %s: %w", opts.ResumeBranch, err)
 		}
 	} else {
@@ -2105,6 +2118,11 @@ func (m *Manager) reuseIdlePolecatLocked(name string, opts AddOptions) (*Polecat
 		// CheckoutResetBranch (`git checkout -B`) creates or resets the branch to
 		// the start point. Use this instead of CheckoutNewBranch because the local
 		// branch may already exist from a prior run on this idle polecat.
+		// `checkout -B` refuses a branch another worktree holds, so release it
+		// from any other worktree first (hq-6e5b6k).
+		if err := releaseResumeBranch(polecatGit, branchName, clonePath); err != nil {
+			return nil, err
+		}
 		if err := polecatGit.CheckoutResetBranch(branchName, startPoint); err != nil {
 			return nil, fmt.Errorf("checking out resume branch %s from %s: %w", branchName, startPoint, err)
 		}
@@ -3516,4 +3534,20 @@ func assessStaleness(info *StalenessInfo, threshold int) (bool, string) {
 	// No session but has agent bead without special state = clean up
 	// (The session is the source of truth for liveness)
 	return true, "no active session"
+}
+
+// releaseResumeBranch detaches every other worktree that has branch checked
+// out, so the worktree at keepPath is its only owner. Polecat worktrees share
+// one repository: if two of them held the same branch, a rebase here would
+// move the other's HEAD while its index and files stayed on the old tree, and
+// its next auto-commit would revert main (hq-6e5b6k).
+func releaseResumeBranch(g *git.Git, branch, keepPath string) error {
+	detached, err := g.ReleaseBranchFromOtherWorktrees(branch, keepPath)
+	for _, p := range detached {
+		style.PrintWarning("detached %s from %s (files untouched) so this dispatch is the branch's only worktree (hq-6e5b6k)", p, branch)
+	}
+	if err != nil {
+		return fmt.Errorf("releasing resume branch %s: %w", branch, err)
+	}
+	return nil
 }
