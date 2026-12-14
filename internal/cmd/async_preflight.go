@@ -59,6 +59,7 @@ var preflightAsyncRunCmd = &cobra.Command{
 		if asyncPreflightMarker == "" {
 			return fmt.Errorf("--marker is required")
 		}
+		scrubAsyncPreflightEnv()
 		if asyncPreflightDetach {
 			return spawnDetachedAsyncPreflight(asyncPreflightMarker)
 		}
@@ -66,6 +67,21 @@ var preflightAsyncRunCmd = &cobra.Command{
 		defer stop()
 		return asyncpreflight.Run(ctx, asyncPreflightMarker, asyncpreflight.DefaultRunDeps())
 	},
+}
+
+// asyncPreflightScrubbedEnv are polecat-session settings that must not reach the
+// detached preflight. KASB_TEST_SLOT_MAX_WAIT (hq-c62gxo) bounds a polecat's own
+// wait for a host test slot and then says "submit with gt done --async-preflight";
+// the async preflight IS that submission, so it waits for its slot as long as it
+// takes instead of failing after the polecat's bound.
+var asyncPreflightScrubbedEnv = []string{"KASB_TEST_SLOT_MAX_WAIT"}
+
+// scrubAsyncPreflightEnv removes them from this process, so every child the
+// runner starts (preflight, its pytest stages) inherits the unbounded wait.
+func scrubAsyncPreflightEnv() {
+	for _, key := range asyncPreflightScrubbedEnv {
+		_ = os.Unsetenv(key)
+	}
 }
 
 var mqPreflightGateCmd = &cobra.Command{
