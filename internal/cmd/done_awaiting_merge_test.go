@@ -16,6 +16,10 @@ type fakeAwaitingMergeBeads struct {
 	updates     map[string]beads.UpdateOptions
 	updateErr   error
 	updateCalls int
+	// updateErrFor, when set, decides each write's result (hq-ymk7lq);
+	// actors records the per-write actor override in call order.
+	updateErrFor func(beads.UpdateOptions) error
+	actors       []string
 }
 
 func (f *fakeAwaitingMergeBeads) FindPendingMRsForIssue(string) ([]*beads.Issue, error) {
@@ -39,6 +43,10 @@ func (f *fakeAwaitingMergeBeads) Update(id string, opts beads.UpdateOptions) err
 		f.updates = map[string]beads.UpdateOptions{}
 	}
 	f.updates[id] = opts
+	f.actors = append(f.actors, opts.Actor)
+	if f.updateErrFor != nil {
+		return f.updateErrFor(opts)
+	}
 	return f.updateErr
 }
 

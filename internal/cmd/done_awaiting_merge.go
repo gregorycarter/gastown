@@ -115,6 +115,13 @@ func isTerminalMRStatus(status string) bool {
 // of the capacity scheduler's status=="open" readiness test, so nothing
 // re-dispatches it while the MR is in the queue; the label is what
 // postMergeMR removes and what the convoy feeder and gt doctor read.
+//
+// hq-ymk7lq: bd refuses to clear another actor's live in_progress claim
+// ("cannot reassign ... held by X"). A carried source (assignee factotum, gt
+// done run by the polecat) or an actor-form mismatch therefore lost its
+// hold. The hold is the claim's legitimate hand-off to the merge queue, so
+// a refused write is retried once AS the assignee gt done read. That is not
+// --force: if someone else has claimed the bead since, bd still refuses.
 func holdSourceForMerge(bd awaitingMergeBeads, hookedBeadID string, hookedBead *beads.Issue, mrID string) error {
 	inProgress := string(beads.StatusInProgress)
 	noAssignee := ""
@@ -128,8 +135,29 @@ func holdSourceForMerge(bd awaitingMergeBeads, hookedBeadID string, hookedBead *
 			opts.RemoveLabels = append(opts.RemoveLabels, existing)
 		}
 	}
-	return bd.Update(hookedBeadID, opts)
+	err := bd.Update(hookedBeadID, opts)
+	if err == nil {
+		return nil
+	}
+	holder := ""
+	if hookedBead != nil {
+		holder = strings.TrimSpace(hookedBead.Assignee)
+	}
+	if holder == "" || holder == strings.TrimSpace(os.Getenv("BD_ACTOR")) {
+		return err
+	}
+	opts.Actor = holder
+	if retryErr := bd.Update(hookedBeadID, opts); retryErr != nil {
+		return fmt.Errorf("%v; retry as assignee %q: %w", err, holder, retryErr)
+	}
+	fmt.Fprintf(os.Stderr, "Source bead %s hold written as its assignee %s (claim handed to the merge queue)\n", hookedBeadID, holder)
+	return nil
 }
+
+// doneSourceHoldErr records a failed source hold. gt done still finishes its
+// bookkeeping (the MR exists), then exits non-zero and keeps the session
+// instead of reporting success with the source unheld (hq-ymk7lq).
+var doneSourceHoldErr error
 
 // applyMRHoldOrClose is the single decision point gt done uses in place of an
 // unconditional Close. It returns true when the bead was held (caller must not
@@ -143,9 +171,11 @@ func applyMRHoldOrClose(bd awaitingMergeBeads, townRoot, exitType, hookedBeadID 
 		return false, decision.Reason
 	}
 	if err := holdSourceForMerge(bd, hookedBeadID, hookedBead, decision.MRID); err != nil {
-		// Non-fatal, but loud: falling through to the close would resurrect the
-		// exact bug this replaces, so leave the bead as-is for the Witness.
-		fmt.Fprintf(os.Stderr, "Warning: couldn't hold source bead %s for MR %s: %v\n", hookedBeadID, decision.MRID, err)
+		// Never fall through to the close (that resurrects the bug this
+		// replaces); leave the bead as-is and make gt done fail (hq-ymk7lq).
+		doneSourceHoldErr = fmt.Errorf("source bead %s NOT held for MR %s (add %s by hand): %w",
+			hookedBeadID, decision.MRID, beads.AwaitingMergeLabel(decision.MRID), err)
+		fmt.Fprintf(os.Stderr, "ERROR: %v\n", doneSourceHoldErr)
 		return true, decision.Reason
 	}
 	fmt.Fprintf(os.Stderr, "Source bead %s held open (in_progress, %s) until %s lands\n",

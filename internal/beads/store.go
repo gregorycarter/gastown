@@ -423,6 +423,9 @@ func (b *Beads) storeUpdate(id string, opts UpdateOptions) error {
 	}
 
 	actor := b.getActor()
+	if opts.Actor != "" && !b.isolated {
+		actor = opts.Actor
+	}
 
 	// Apply updates if there are field changes
 	if len(updates) > 0 {

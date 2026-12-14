@@ -541,6 +541,11 @@ type UpdateOptions struct {
 	AddLabels    []string // Labels to add
 	RemoveLabels []string // Labels to remove
 	SetLabels    []string // Labels to set (replaces all existing)
+	// Actor, when non-empty, runs this one write as that actor (BD_ACTOR)
+	// instead of the caller's. hq-ymk7lq: gt done hands a source bead to the
+	// merge queue on behalf of its current assignee, and bd's in_progress
+	// claim guard only lets the holder clear its own claim.
+	Actor string
 }
 
 // Beads wraps bd CLI operations for a working directory.
@@ -806,7 +811,13 @@ func (b *Beads) run(args ...string) ([]byte, error) {
 // When stdinData is nil, behaves identically to run. Use this for flags like
 // --body-file=- that read multi-line content from stdin (avoids embedding
 // newlines in --description, which bd 1.0.3+ rejects).
-func (b *Beads) runWithStdin(stdinData []byte, args ...string) (_ []byte, retErr error) {
+func (b *Beads) runWithStdin(stdinData []byte, args ...string) ([]byte, error) {
+	return b.runWithStdinAs("", stdinData, args...)
+}
+
+// runWithStdinAs is runWithStdin with an optional per-call BD_ACTOR override
+// (empty = the inherited actor). Isolated wrappers never take an override.
+func (b *Beads) runWithStdinAs(actor string, stdinData []byte, args ...string) (_ []byte, retErr error) {
 	// kasb-fxi7k: a write invalidates memoised reads, both before it starts and
 	// after it ends, so no read that overlapped it is ever served from memo.
 	noteBdInvocation(args)
@@ -827,6 +838,9 @@ func (b *Beads) runWithStdin(stdinData []byte, args ...string) (_ []byte, retErr
 	// (e.g., after daemon is killed during shutdown). Only if bd supports it.
 	beadsDir := b.getResolvedBeadsDir()
 	runEnv := append(b.buildRunEnv(), "BEADS_DIR="+beadsDir)
+	if actor != "" && !b.isolated {
+		runEnv = append(StripEnvKey(runEnv, "BD_ACTOR"), "BD_ACTOR="+actor)
+	}
 	fullArgs := MaybePrependAllowStaleWithEnv(runEnv, args)
 
 	// Bound the subprocess runtime so a slow Dolt response doesn't leave bd
@@ -2310,7 +2324,7 @@ func (b *Beads) Update(id string, opts UpdateOptions) error {
 		}
 	}
 
-	_, err := b.runWithStdin(stdinData, args...)
+	_, err := b.runWithStdinAs(opts.Actor, stdinData, args...)
 	return err
 }
 

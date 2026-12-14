@@ -761,6 +761,7 @@ func init() {
 
 func runDone(cmd *cobra.Command, args []string) (retErr error) {
 	defer func() { telemetry.RecordDone(context.Background(), strings.ToUpper(doneStatus), retErr) }()
+	doneSourceHoldErr = nil
 	// Guard: Only polecats should call gt done
 	// Crew, deacons, witnesses etc. don't use gt done - they persist across tasks.
 	// Polecat sessions end with gt done — the session is cleaned up, but the
@@ -2425,6 +2426,12 @@ notifyWitness:
 	if !isPolecat {
 		fmt.Printf("%s Session exiting\n", style.Bold.Render("→"))
 		fmt.Printf("  Witness will handle cleanup.\n")
+	}
+
+	// hq-ymk7lq: a source that could not be held keeps the session for
+	// recovery and fails gt done, instead of a silent "verified" success.
+	if doneSourceHoldErr != nil {
+		return fmt.Errorf("gt done: MR submitted, but %w", doneSourceHoldErr)
 	}
 
 	// Retire the live session as the final action. The PID exclusion prevents
