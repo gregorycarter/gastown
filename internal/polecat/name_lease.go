@@ -118,3 +118,29 @@ func leasedInProcess(rigPath, name string) bool {
 	_, ok := leasedLocks.Load(polecatLockPath(rigPath, name))
 	return ok
 }
+
+// LifecycleLockBusy reports, without waiting, whether another holder has the
+// polecat's lifecycle lock right now (a dispatch lease from name allocation or
+// idle reuse until session start, a nuke, a session restart), and who. It
+// never creates or removes anything but the lock file itself. hq-zh1j82:
+// retire uses it to skip only the sandbox a dispatch is using instead of the
+// whole rig while any startup reservation exists.
+func (m *Manager) LifecycleLockBusy(name string) (string, bool) {
+	if leasedInProcess(m.rig.Path, name) {
+		return fmt.Sprintf("pid %d dispatch", os.Getpid()), true
+	}
+	lockPath := polecatLockPath(m.rig.Path, name)
+	if _, err := os.Stat(lockPath); os.IsNotExist(err) {
+		return "", false
+	}
+	fl := flock.New(lockPath)
+	locked, err := fl.TryLock()
+	if err != nil {
+		return "lock state unreadable: " + err.Error(), true
+	}
+	if !locked {
+		return readPolecatLockHolder(lockPath), true
+	}
+	_ = fl.Unlock()
+	return "", false
+}

@@ -108,7 +108,13 @@ func init() {
 	polecatCmd.AddCommand(command)
 }
 
-func retirePolecat(town, rigName, name string, mgr *polecat.Manager, dry bool) polecat.Retirement {
+// retireManager is the part of *polecat.Manager that retirePolecat uses; tests replace it.
+type retireManager interface {
+	LifecycleLockBusy(name string) (string, bool)
+	RetireMerged(name string, dryRun bool) (polecat.Retirement, error)
+}
+
+func retirePolecat(town, rigName, name string, mgr retireManager, dry bool) polecat.Retirement {
 	row := polecat.Retirement{Rig: rigName, Worker: name, Status: "retained"}
 	unlock, err := tryAcquireSlingAssigneeLock(town, rigName+"/polecats/"+name)
 	if err != nil {
@@ -116,7 +122,7 @@ func retirePolecat(town, rigName, name string, mgr *polecat.Manager, dry bool) p
 		return row
 	}
 	defer unlock()
-	if reason := retireReservationBlocker(town, rigName); reason != "" {
+	if reason := retireReservationBlocker(town, rigName, name, mgr); reason != "" {
 		row.Reason = reason
 		return row
 	}
@@ -130,17 +136,30 @@ func retirePolecat(town, rigName, name string, mgr *polecat.Manager, dry bool) p
 	return result
 }
 
-func retireReservationBlocker(town, rigName string) string {
-	reservations, err := readPolecatAdmissionReservations(town)
-	if err != nil {
-		return "admission state unavailable: " + err.Error()
+// retireReservationBlocker refuses only the sandbox a startup is using
+// (hq-zh1j82). A rig startup reservation is taken before the worker name is
+// known, and from name allocation or idle reuse until its session starts the
+// dispatch holds that worker's lifecycle lock (NameLease, hq-mbtpd3), the same
+// lock RetireMerged takes. So the busy sandbox is the one whose lock is held;
+// every other sandbox of the rig stays retirable. A worker the scheduler has
+// screened but not yet leased is safe too: its reuse finds the sandbox gone,
+// is refused, and the spawn moves to the next candidate or a new name.
+// Blocking the whole rig on any reservation starved retirement under load
+// (14 Dec: 36/36 dirs, every spawn refused).
+func retireReservationBlocker(town, rigName, name string, mgr retireManager) string {
+	holder, busy := mgr.LifecycleLockBusy(name)
+	if !busy {
+		return ""
 	}
-	for _, reservation := range reservations {
-		if reservation.Rig == rigName {
-			return "rig startup reservation in progress"
+	reservations, err := readPolecatAdmissionReservations(town)
+	if err == nil {
+		for _, reservation := range reservations {
+			if reservation.Rig == rigName {
+				return "startup in progress on this sandbox (" + holder + ")"
+			}
 		}
 	}
-	return ""
+	return "sandbox lifecycle lock held (" + holder + ")"
 }
 
 // idleCleanMinIdle is how long an idle session must have been inactive
@@ -225,7 +244,7 @@ func newIdleCapOps(town, rigName string, r *rig.Rig, mgr *polecat.Manager, keep 
 				return row
 			}
 			defer unlock()
-			if reason := retireReservationBlocker(town, rigName); reason != "" {
+			if reason := retireReservationBlocker(town, rigName, name, mgr); reason != "" {
 				row.Reason = tag + ": " + reason
 				return row
 			}
