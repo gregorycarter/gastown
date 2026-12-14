@@ -51,6 +51,9 @@ import (
 // This is recovery-focused: normal wake is handled by feed subscription (bd activity --follow).
 // The daemon is the safety net for dead sessions, GUPP violations, and orphaned work.
 type Daemon struct {
+	// retireNextAt: earliest time of the next retirement sweep (hq-1mlu9y).
+	// Heartbeat goroutine only.
+	retireNextAt time.Time
 	config        *Config
 	patrolConfig  *DaemonPatrolConfig
 	tmux          *tmux.Tmux
