@@ -1214,7 +1214,15 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 				}
 
 				skipClose := false
-				if skipReason, fatal := doneSourceCloseSkipReason(bd, issueID, sourceIssueForNoMerge); skipReason != "" {
+				// hq-gc6ys4: a bead whose MR is still pending is not "already
+				// fixed": its change is in the queue, not on main. Closing it
+				// makes the lander drop that MR as STALE. Escalate instead.
+				if pendingReason := doneNoMRPendingMRSkipReasonFn(bd, issueID); pendingReason != "" {
+					style.PrintWarning("%s", pendingReason)
+					fmt.Printf("  The bead will remain open for witness/mayor review.\n")
+					notifyDoneCloseSkipped(townRoot, rigName, sender, issueID, pendingReason)
+					skipClose = true
+				} else if skipReason, fatal := doneSourceCloseSkipReason(bd, issueID, sourceIssueForNoMerge); skipReason != "" {
 					style.PrintWarning("%s", skipReason)
 					fmt.Printf("  The bead will remain open for witness/mayor review.\n")
 					notifyDoneCloseSkipped(townRoot, rigName, sender, issueID, skipReason)

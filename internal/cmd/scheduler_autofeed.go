@@ -72,6 +72,9 @@ type autoFeedPolicy struct {
 	MaxOpsSlots int
 	// OpsWorking is how many ops-labelled beads polecats are already on.
 	OpsWorking int
+	// PendingMRs maps a candidate ID to the non-terminal merge request whose
+	// source_issue it is (hq-gc6ys4). Such a candidate is in flight.
+	PendingMRs map[string]string
 }
 
 // isOpsBead reports whether a bead carries a label that marks it as
@@ -164,6 +167,10 @@ func selectAutoFeedCandidates(candidates []autoFeedCandidate, policy autoFeedPol
 		}
 		if scheduled[c.ID] {
 			reject(c, "already-scheduled")
+			continue
+		}
+		if mr := policy.PendingMRs[c.ID]; mr != "" {
+			reject(c, "open-mr="+mr)
 			continue
 		}
 		if label, found := hasAnyLabel(c.Labels, policy.ExcludeLabels); found {
@@ -471,6 +478,7 @@ func autoFeedSchedulerWithAllowLabels(townRoot string, floorOverride int, dryRun
 		ExcludeLabels: schedulerCfg.DispatchExcludeLabels(),
 		MaxOpsSlots:   schedulerCfg.GetAutoFeedMaxOpsSlots(),
 		OpsWorking:    result.OpsWorking,
+		PendingMRs:    pendingMRSourcesFn(townRoot, candidateIDs),
 	}
 
 	selected, rejected := selectAutoFeedCandidates(candidates, policy, areScheduled(candidateIDs), need)

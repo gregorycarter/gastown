@@ -2,6 +2,8 @@
 package beads
 
 import (
+	"encoding/json"
+	"fmt"
 	"strings"
 )
 
@@ -158,4 +160,65 @@ func (b *Beads) findPendingMRsForIssueOnce(issueID string) ([]*Issue, error) {
 func MatchesMRSourceIssue(description, issueID string) bool {
 	needle := "source_issue: " + issueID + "\n"
 	return strings.Contains(description, needle)
+}
+
+// pendingMRSourceQuery selects every non-terminal merge-request bead (open,
+// in_progress or blocked, in the wisps table or the issues table) with its
+// description, from which the source_issue is read.
+const pendingMRSourceQuery = "SELECT w.id AS id, w.description AS description FROM wisps w " +
+	"JOIN wisp_labels l ON w.id = l.issue_id " +
+	"WHERE l.label = 'gt:merge-request' AND w.status IN ('open','in_progress','blocked') " +
+	"UNION ALL " +
+	"SELECT i.id AS id, i.description AS description FROM issues i " +
+	"JOIN labels l ON i.id = l.issue_id " +
+	"WHERE l.label = 'gt:merge-request' AND i.status IN ('open','in_progress','blocked')"
+
+// PendingMRSourceIssues maps each source_issue named by a non-terminal
+// merge-request bead in this database to that MR's ID (hq-gc6ys4).
+//
+// The scheduler reads this straight from the queue so a source whose MR was
+// created by hand, or whose awaiting-merge hold failed, is still never fed
+// to a fresh polecat while its MR is pending. One SQL query per database;
+// no per-MR bd show.
+func (b *Beads) PendingMRSourceIssues() (map[string]string, error) {
+	out, err := b.run("sql", "--json", pendingMRSourceQuery)
+	if err != nil {
+		return nil, err
+	}
+	return parsePendingMRSources(out)
+}
+
+// parsePendingMRSources turns pendingMRSourceQuery's JSON rows into
+// source_issue -> MR ID. When two pending MRs name one source, the larger ID
+// wins so the answer is deterministic.
+func parsePendingMRSources(out []byte) (map[string]string, error) {
+	sources := map[string]string{}
+	trimmed := strings.TrimSpace(string(out))
+	if trimmed == "" || trimmed == "null" {
+		return sources, nil
+	}
+	if !isJSONBytes(out) {
+		return nil, fmt.Errorf("pending merge-request query: non-JSON output")
+	}
+	var rows []struct {
+		ID          string `json:"id"`
+		Description string `json:"description"`
+	}
+	if err := json.Unmarshal(out, &rows); err != nil {
+		return nil, fmt.Errorf("pending merge-request query: %w", err)
+	}
+	for _, row := range rows {
+		fields := ParseMRFields(&Issue{Description: row.Description})
+		if fields == nil {
+			continue
+		}
+		src := strings.TrimSpace(fields.SourceIssue)
+		if src == "" || row.ID == "" {
+			continue
+		}
+		if prev, ok := sources[src]; !ok || row.ID > prev {
+			sources[src] = row.ID
+		}
+	}
+	return sources, nil
 }

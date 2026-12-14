@@ -902,6 +902,9 @@ type scheduledContextAssessment struct {
 	// held is the dispatch-hold label (autofeed exclude list or
 	// dispatch:hold) on the work bead now; "" otherwise (hq-mw7902).
 	held string
+	// pendingMR is the non-terminal merge request whose source_issue is this
+	// work bead; "" otherwise (hq-gc6ys4). Such a bead is in flight.
+	pendingMR string
 }
 
 // pauseReason explains, in one short phrase, why `gt scheduler list` shows a
@@ -922,6 +925,9 @@ func (a scheduledContextAssessment) pauseReason() string {
 	}
 	if a.held != "" {
 		return "held: " + a.held
+	}
+	if a.pendingMR != "" {
+		return "open MR " + a.pendingMR
 	}
 	if a.recoveryError != "" {
 		return "recovery: " + a.recoveryError
@@ -1251,6 +1257,9 @@ func assessScheduledContexts(townRoot string) ([]scheduledContextAssessment, err
 		schedulerCfg = nil // default deny-list
 	}
 
+	// hq-gc6ys4: read the merge queue itself, not only the awaiting-merge label.
+	pendingMRs := pendingMRSourcesFn(townRoot, blockedQueryIDs)
+
 	seenWork := make(map[string]bool)
 	assessments := make([]scheduledContextAssessment, 0, len(candidates))
 	for _, candidate := range candidates {
@@ -1283,6 +1292,7 @@ func assessScheduledContexts(townRoot string) ([]scheduledContextAssessment, err
 				candidate.recoveryError = resumeErr.Error()
 			}
 		}
+		applyPendingMRGuard(&candidate, pendingMRs)
 		applyDispatchHold(&candidate, schedulerCfg)
 		assessments = append(assessments, candidate)
 	}
