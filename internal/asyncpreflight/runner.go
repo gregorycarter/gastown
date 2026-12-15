@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -94,6 +95,36 @@ func DefaultRunDeps() RunDeps {
 			return signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 		},
 	}
+}
+
+// ReceiptLauncherError marks a run whose command line preflight.py refused
+// (hq-7gu25e): argparse exit 2, no test ran. The worker's code was not judged.
+const ReceiptLauncherError = "launcher_error"
+
+// argparseErrorRe is argparse's own last line, e.g. "preflight.py: error: the
+// following arguments are required: --acceptance-test".
+var argparseErrorRe = regexp.MustCompile(`(?m)^\S*preflight\.py: error: .+$`)
+
+// launcherError returns preflight's argparse error from the log written since
+// offset, or "" when the exit was anything else.
+func launcherError(logPath string, offset int64, code int) string {
+	if code != 2 {
+		return ""
+	}
+	f, err := os.Open(logPath)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return ""
+	}
+	// argparse fails at once, so its output is short; a long log is another failure.
+	raw, err := io.ReadAll(io.LimitReader(f, 64<<10))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(argparseErrorRe.Find(raw)))
 }
 
 // HostPressure reports the load average and, where the host exposes it, the
@@ -370,6 +401,10 @@ func Run(ctx context.Context, markerPath string, deps RunDeps) error {
 		_ = os.Remove(receiptAbs) // never read a receipt from an earlier attempt
 		// Filesystem times can be coarser than the clock; allow a second of slack.
 		runStart := deps.Now().Add(-time.Second)
+		var logOffset int64 // where this attempt's output starts
+		if info, err := logFile.Stat(); err == nil {
+			logOffset = info.Size()
+		}
 		fmt.Fprintf(logFile, "%s async preflight %s@%s in %s: %s\n", stamp(), m.Source, m.Head, m.Worktree, strings.Join(command, " "))
 
 		// kasb-84hoc: the heartbeat watches for supersession and stops the
@@ -616,6 +651,12 @@ func Run(ctx context.Context, markerPath string, deps RunDeps) error {
 				// through and record the environmental receipt as it stands.
 			}
 			break
+		}
+		// hq-7gu25e: preflight refused its own command line. The same command
+		// fails the same way, so never rerun it, and name the real error, not the
+		// host load.
+		if line := launcherError(m.Log, logOffset, code); line != "" {
+			return finish(StatusError, "launcher error, not a code failure: "+line+" (exit 2, no tests ran)", &exit, ReceiptLauncherError)
 		}
 		// hq-y1q7ew: no receipt means the preflight recorded no product failure;
 		// the host killed its process group. Record what the host was doing and

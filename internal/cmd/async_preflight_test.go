@@ -152,7 +152,7 @@ func asyncGateFixture(t *testing.T, status string) (rig string, mr *beads.Issue,
 	rig = t.TempDir()
 	m, path, _, err := asyncpreflight.Prepare(asyncpreflight.StartRequest{RigPath: rig, Rig: "kasb_core", Source: source.ID,
 		Branch: "polecat/chrome/kasb-test.1+abc", Head: strings.Repeat("a", 40), Worktree: "/w",
-		Prefix: []string{"preflight"}, Args: []string{"--requirement", "R"}, Now: time.Now()})
+		Prefix: []string{"preflight"}, Args: []string{"--requirement", "R", "--acceptance-test", "A"}, Now: time.Now()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,6 +204,31 @@ func TestPreflightGateFailedReturnsSameMRToOriginalWorker(t *testing.T) {
 	// A second pass does not re-apply to a blocked MR.
 	if _, applied, _ := runPreflightGate(rig, mr.ID, "", true, deps); applied {
 		t.Fatal("re-applied to a blocked MR")
+	}
+}
+
+// hq-7gu25e: a launcher error goes back to the same worker with the real error and
+// "change no code", in the form the same-MR repair sweep and bt_land.sh match.
+func TestPreflightGateLauncherErrorAsksForFlagsNotCode(t *testing.T) {
+	rig, mr, _, show, m := asyncGateFixture(t, asyncpreflight.StatusError)
+	const line = "preflight.py: error: the following arguments are required: --acceptance-test"
+	m.Reason, m.ReceiptStatus = "launcher error, not a code failure: "+line, asyncpreflight.ReceiptLauncherError
+	if err := asyncpreflight.Save(asyncpreflight.ParseMRFields(mr.Description).RunPath, m); err != nil {
+		t.Fatal(err)
+	}
+	var reason string
+	res, applied, err := runPreflightGate(rig, mr.ID, "", true, preflightGateDeps{
+		show:    show,
+		block:   func(id, r string) error { reason = r; return nil },
+		comment: func(id, text string) error { return nil },
+		now:     time.Now,
+	})
+	if err != nil || !applied || res.State != asyncpreflight.GateFailed {
+		t.Fatalf("res=%+v applied=%v err=%v", res, applied, err)
+	}
+	if !strings.HasPrefix(reason, "async preflight ") || !strings.Contains(reason, line) ||
+		!strings.Contains(reason, "Change no code") || strings.Contains(reason, "fixed head") {
+		t.Fatalf("reason = %q", reason)
 	}
 }
 
@@ -310,7 +335,7 @@ func TestAsyncPreflightTimeoutFromSettings(t *testing.T) {
 	head := strings.Repeat("a", 40)
 	sub, err := startAsyncPreflightForDone(s, t.TempDir(), "kasb_core", "kasb-x.1", "b", "/w", "", fakeRev(head),
 		func() (string, error) { return head, nil }, func() (string, error) { return "", nil },
-		[]string{"--requirement", "R"}, time.Now(), asyncpreflight.RebaseRecord{})
+		[]string{"--requirement", "R", "--acceptance-test", "A"}, time.Now(), asyncpreflight.RebaseRecord{})
 	if err != nil {
 		t.Fatal(err)
 	}

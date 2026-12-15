@@ -316,7 +316,12 @@ func runPreflightGate(rigPath, mrID, branchHead string, apply bool, d preflightG
 	if !apply || !res.NeedsFix() || mr.Status != "open" {
 		return res, false, nil
 	}
-	reason := truncateGateReason("async preflight "+res.State+": "+res.Reason+". Fix it on the SAME branch, run the preflight on the fixed head, push, then gt mq resubmit-recovery and gt done --pre-verified.", 3500)
+	fix := "Fix it on the SAME branch, run the preflight on the fixed head, push, then gt mq resubmit-recovery and gt done --pre-verified."
+	if res.Run != nil && res.Run.ReceiptStatus == asyncpreflight.ReceiptLauncherError {
+		// hq-7gu25e: nothing in the code was judged; only the flags were wrong.
+		fix = "Change no code: run the preflight again on the SAME branch and head with the corrected flags, then gt mq resubmit-recovery and gt done --pre-verified."
+	}
+	reason := truncateGateReason("async preflight "+res.State+": "+res.Reason+". "+fix, 3500)
 	if err := d.block(mrID, reason); err != nil {
 		return res, false, fmt.Errorf("blocking %s: %w", mrID, err)
 	}

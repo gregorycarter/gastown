@@ -21,7 +21,7 @@ func TestRebaseRecordRoundTrip(t *testing.T) {
 	for _, rec := range records {
 		rig := t.TempDir()
 		m, path, reused, err := Prepare(StartRequest{RigPath: rig, Rig: "kasb_core", Source: src, Branch: "b", Head: head, Worktree: "/w",
-			Prefix: []string{"python3", "preflight.py", "run"}, Args: []string{"--requirement", "R"}, Now: time.Now(), Rebase: rec})
+			Prefix: []string{"python3", "preflight.py", "run"}, Args: []string{"--requirement", "R", "--acceptance-test", "A"}, Now: time.Now(), Rebase: rec})
 		if err != nil || reused {
 			t.Fatalf("Prepare: reused=%v err=%v", reused, err)
 		}

@@ -885,7 +885,7 @@ func TestDoneRebase_RecordOnMarkerAndMR(t *testing.T) {
 	rec := asyncpreflight.RebaseRecord{Rebased: true, From: strings.Repeat("a", 40), Onto: strings.Repeat("e", 40), Behind: 3}
 	sub, err := startAsyncPreflightForDone(asyncSettings(true), t.TempDir(), "kasb_core", "kasb-x.1", "polecat/nux/kasb-x.1", "/w", "", fakeRev(head),
 		func() (string, error) { return head, nil }, func() (string, error) { return "", nil },
-		[]string{"--requirement", "R"}, time.Now(), rec)
+		[]string{"--requirement", "R", "--acceptance-test", "A"}, time.Now(), rec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -945,6 +945,19 @@ func TestRetireWorktreeAsyncPreflights(t *testing.T) {
 // gate). Uses the routed-submit runDone harness with the source's
 // merge_strategy switched to direct.
 func TestRunDoneRefusesAsyncPreflightWithDirectMerge(t *testing.T) {
+	assertRunDoneRefusesAsyncPreflight(t, "direct", []string{"--", "--requirement", "R", "--acceptance-test", "A"},
+		"--async-preflight does not apply to the direct merge strategy")
+}
+
+// hq-7gu25e: a missing preflight flag is refused by name before any push, MR or
+// marker, on the ordinary MR path.
+func TestRunDoneRefusesAsyncPreflightWithoutRequiredFlags(t *testing.T) {
+	assertRunDoneRefusesAsyncPreflight(t, "mr", []string{"--", "--requirement", "R"},
+		"--async-preflight is missing --acceptance-test: nothing was submitted")
+}
+
+func assertRunDoneRefusesAsyncPreflight(t *testing.T, mergeStrategy string, argv []string, want string) {
+	t.Helper()
 	// runDone works in the symlink-resolved worktree path (macOS /private/var);
 	// the fixture's bd stub compares paths as created, so create them resolved.
 	if tmp, err := filepath.EvalSymlinks(os.TempDir()); err == nil {
@@ -962,7 +975,7 @@ func TestRunDoneRefusesAsyncPreflightWithDirectMerge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(bdPath, []byte(strings.ReplaceAll(string(raw), "merge_strategy: mr", "merge_strategy: direct")), 0o755); err != nil {
+	if err := os.WriteFile(bdPath, []byte(strings.ReplaceAll(string(raw), "merge_strategy: mr", "merge_strategy: "+mergeStrategy)), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	resetDoneFlagsForTest(t)
@@ -992,12 +1005,15 @@ func TestRunDoneRefusesAsyncPreflightWithDirectMerge(t *testing.T) {
 	updateAgentStateOnDoneFn = func(cwd, townRoot, exitType, issueID string) error { return nil }
 
 	cmd := &cobra.Command{}
-	if err := cmd.Flags().Parse([]string{"--", "--requirement", "R"}); err != nil {
+	if err := cmd.Flags().Parse(argv); err != nil {
 		t.Fatal(err)
 	}
 	err = runDone(cmd, cmd.Flags().Args())
-	if err == nil || !strings.Contains(err.Error(), "--async-preflight does not apply to the direct merge strategy") {
-		t.Fatalf("want the direct-merge refusal, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("want refusal %q, got %v", want, err)
+	}
+	if markers, _ := filepath.Glob(filepath.Join(asyncpreflight.Dir(filepath.Join(townRoot, "gastown")), "*")); len(markers) != 0 {
+		t.Fatalf("no marker may be created: %v", markers)
 	}
 	if len(*launches) != 0 {
 		t.Fatalf("no preflight may start: %v", *launches)
@@ -1008,6 +1024,9 @@ func TestRunDoneRefusesAsyncPreflightWithDirectMerge(t *testing.T) {
 	}
 	if mainTip := hqGit(t, workDir, "rev-parse", "origin/main"); !strings.Contains(remote, mainTip+"\trefs/heads/main") {
 		t.Fatalf("main moved: %s", remote)
+	}
+	if _, err := os.Stat(logPath); os.IsNotExist(err) {
+		return // refused before the first bd call: no MR can exist
 	}
 	log := readSubmitSourceBDLog(t, logPath)
 	assertBDLogNotContains(t, log, currentBeadsDir, "create --json")

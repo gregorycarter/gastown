@@ -31,8 +31,40 @@ type StartRequest struct {
 // gt owns these: they bind the receipt to the submitted head.
 var forbiddenArgs = []string{"--receipt", "--head", "--source-bead-id", "--red-command", "--red-expect"}
 
+// requiredArgs are the flags preflight.py itself requires, for product and
+// infrastructure-only heads alike. Without them it exits 2 in half a second with
+// zero tests run, after the MR already exists (hq-7gu25e).
+var requiredArgs = []string{"--requirement", "--acceptance-test"}
+
+// missingRequiredArgs returns the required flags that args does not give a value.
+func missingRequiredArgs(args []string) []string {
+	var missing []string
+	for _, flag := range requiredArgs {
+		found := false
+		for i, a := range args {
+			name, value, hasValue := strings.Cut(a, "=")
+			if name != flag {
+				continue
+			}
+			if !hasValue && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				value = args[i+1]
+			}
+			if strings.TrimSpace(value) != "" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			missing = append(missing, flag)
+		}
+	}
+	return missing
+}
+
 // ValidateArgs refuses preflight arguments that would let the receipt prove
-// something other than the submitted head, or that never admit a submission.
+// something other than the submitted head, that never admit a submission, or
+// that preflight.py would reject before running a test. gt done calls it before
+// any side effect, so a refusal leaves no MR and no marker.
 func ValidateArgs(args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("--async-preflight needs the preflight arguments after --, e.g. gt done --async-preflight -- --requirement R --acceptance-test A")
@@ -55,6 +87,9 @@ func ValidateArgs(args []string) error {
 		if i == 0 && !strings.HasPrefix(a, "-") {
 			return fmt.Errorf("preflight subcommand %q is not a preflight run", a)
 		}
+	}
+	if missing := missingRequiredArgs(args); len(missing) > 0 {
+		return fmt.Errorf("--async-preflight is missing %s: nothing was submitted. Run gt done --async-preflight -- --requirement <ID> --acceptance-test <AT-ID>; take the IDs from the bead, or from scripts/delivery/test-inventory.json", strings.Join(missing, " and "))
 	}
 	return nil
 }

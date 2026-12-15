@@ -47,6 +47,7 @@ func TestValidateArgs(t *testing.T) {
 	ok := [][]string{
 		{"--requirement", "R", "--acceptance-test", "A"},
 		{"--requirement=R", "--acceptance-test=A", "--stage", "broad"},
+		{"--requirement", "R1", "--requirement", "R2", "--acceptance-test", "A"},
 	}
 	for _, a := range ok {
 		if err := ValidateArgs(a); err != nil {
@@ -67,6 +68,79 @@ func TestValidateArgs(t *testing.T) {
 		if err := ValidateArgs(a); err == nil {
 			t.Errorf("ValidateArgs(%v) accepted", a)
 		}
+	}
+}
+
+// hq-7gu25e: a missing required flag is refused by name, and no marker is created.
+func TestMissingPreflightFlagsAreRefusedBeforeAnyMarker(t *testing.T) {
+	for _, tc := range []struct {
+		args    []string
+		names   []string
+		present string
+	}{
+		{[]string{"--base", "origin/main"}, []string{"--requirement and --acceptance-test"}, ""},
+		{[]string{"--requirement", "AML-01"}, []string{"missing --acceptance-test:"}, "missing --requirement"},
+		{[]string{"--acceptance-test=AT-1"}, []string{"missing --requirement:"}, "missing --acceptance-test"},
+		{[]string{"--requirement", "--acceptance-test", "AT-1"}, []string{"missing --requirement:"}, ""},
+		{[]string{"--requirement=", "--acceptance-test", "AT-1"}, []string{"missing --requirement:"}, ""},
+	} {
+		rig := t.TempDir()
+		req := request(rig, "/w", time.Now())
+		req.Args = tc.args
+		_, _, _, err := Prepare(req)
+		if err == nil {
+			t.Fatalf("Prepare(%v) accepted", tc.args)
+		}
+		for _, want := range append(tc.names, "test-inventory.json") {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("Prepare(%v) = %v, want %q", tc.args, err, want)
+			}
+		}
+		if tc.present != "" && strings.Contains(err.Error(), tc.present) {
+			t.Errorf("Prepare(%v) names a flag that was given: %v", tc.args, err)
+		}
+		if files, _ := filepath.Glob(filepath.Join(Dir(rig), "*")); len(files) != 0 {
+			t.Errorf("Prepare(%v) left %v", tc.args, files)
+		}
+	}
+}
+
+// hq-7gu25e: argparse's exit 2 is a launcher error: one run, the real error in the
+// reason, no host load. The same exit without that line keeps the one rerun.
+func TestRunReportsArgparseExitAsLauncherError(t *testing.T) {
+	const line = "preflight.py: error: the following arguments are required: --acceptance-test"
+	for _, tc := range []struct {
+		name, output string
+		exit, execs  int
+		receipt      string
+	}{
+		{"argparse", "usage: preflight.py [-h]\n" + line, 2, 1, ReceiptLauncherError},
+		{"same line, other exit", line, 1, 2, ""},
+		{"exit 2, other output", "Killed", 2, 2, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRunFixture(t)
+			r.exit = tc.exit
+			deps := r.deps()
+			exec := deps.Exec
+			deps.Exec = func(ctx context.Context, dir string, argv []string, log io.Writer) (int, error) {
+				fmt.Fprintln(log, tc.output)
+				return exec(ctx, dir, argv, log)
+			}
+			if err := Run(context.Background(), r.path, deps); err != nil {
+				t.Fatal(err)
+			}
+			m, err := Load(r.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m.Status != StatusError || m.ReceiptStatus != tc.receipt || r.execs != tc.execs {
+				t.Fatalf("marker %+v execs=%d", m, r.execs)
+			}
+			if launcher := tc.receipt != ""; launcher != strings.Contains(m.Reason, line) || (launcher && (strings.Contains(m.Reason, "loadavg") || m.RecheckedEnvironment != "")) {
+				t.Fatalf("reason %q recheck %q", m.Reason, m.RecheckedEnvironment)
+			}
+		})
 	}
 }
 
