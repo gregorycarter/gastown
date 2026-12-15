@@ -67,6 +67,9 @@ type RunDeps struct {
 	// detection off (hq-n546dg). Detection also needs the preflight's lease
 	// sentinel to report "acquired" in the current attempt.
 	TreeCPU func(rootPid int) (map[int]time.Duration, error)
+	// SlotWait reports whether the run is queued for a shared test slot, which
+	// never counts as a hang (default WaitingForTestSlot; nil skips the check).
+	SlotWait func(rootPid int, logPath string, logFrom int64) (bool, error)
 	// HangWindow overrides the marker's hang window (tests); negative turns
 	// hang detection off.
 	HangWindow time.Duration
@@ -91,6 +94,7 @@ func DefaultRunDeps() RunDeps {
 		Now:      time.Now,
 		Pressure: HostPressure,
 		TreeCPU:  DescendantCPU,
+		SlotWait: WaitingForTestSlot,
 		Signals: func() (context.Context, context.CancelFunc) {
 			return signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 		},
@@ -530,6 +534,15 @@ func Run(ctx context.Context, markerPath string, deps RunDeps) error {
 					if hang.observe(now,
 						func() (os.FileInfo, error) { return os.Stat(logPath) },
 						func() (map[int]time.Duration, error) { return deps.TreeCPU(runnerPid) }) {
+						// hq-0lt7eh: queued for a test slot is not hung. A check that
+						// fails is no evidence of a hang either.
+						if deps.SlotWait != nil {
+							if queued, werr := deps.SlotWait(runnerPid, logPath, logOffset); queued || werr != nil {
+								fmt.Fprintf(logFile, "%s quiet for %s but queued for a test slot (check error: %v); not hung, the hang window restarts (hq-0lt7eh)\n", stamp(), hang.quietFor(now).Round(time.Second), werr)
+								hang.reset()
+								continue
+							}
+						}
 						mu.Lock()
 						timedOutKind = "hung"
 						mu.Unlock()
