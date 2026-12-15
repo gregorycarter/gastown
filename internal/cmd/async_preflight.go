@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -76,12 +77,31 @@ var preflightAsyncRunCmd = &cobra.Command{
 // takes instead of failing after the polecat's bound.
 var asyncPreflightScrubbedEnv = []string{"KASB_TEST_SLOT_MAX_WAIT"}
 
+// asyncPreflightTestSlotsEnv caps the host test slots a detached preflight may
+// take (hq-0lt7eh). Every Kasb slot acquirer tries slot-0..slot-(KASB_TEST_SLOTS-1),
+// so a preflight limited to 3 of 4 leaves slot-3 to the polecats' focused runs.
+// The pool itself does not grow. Unset, invalid, or not below KASB_TEST_SLOTS:
+// nothing changes.
+const asyncPreflightTestSlotsEnv = "KASB_ASYNC_PREFLIGHT_TEST_SLOTS"
+
 // scrubAsyncPreflightEnv removes them from this process, so every child the
-// runner starts (preflight, its pytest stages) inherits the unbounded wait.
+// runner starts (preflight, its pytest stages) inherits the unbounded wait and
+// the preflight's own slot cap.
 func scrubAsyncPreflightEnv() {
 	for _, key := range asyncPreflightScrubbedEnv {
 		_ = os.Unsetenv(key)
 	}
+	limit, err := strconv.Atoi(strings.TrimSpace(os.Getenv(asyncPreflightTestSlotsEnv)))
+	if err != nil || limit < 1 {
+		return
+	}
+	// 0 disables the pool and must stay 0; an unset or unreadable total is left
+	// to the acquirers' own default and checks.
+	total, err := strconv.Atoi(strings.TrimSpace(os.Getenv("KASB_TEST_SLOTS")))
+	if err != nil || total <= limit {
+		return
+	}
+	_ = os.Setenv("KASB_TEST_SLOTS", strconv.Itoa(limit))
 }
 
 var mqPreflightGateCmd = &cobra.Command{
