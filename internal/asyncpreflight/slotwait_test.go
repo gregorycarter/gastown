@@ -92,3 +92,24 @@ func TestRunStopsAHangThatIsNotQueued(t *testing.T) {
 		t.Errorf("attempts %v, want the hang stopped and rerun once", h.argvs)
 	}
 }
+
+// The window starts when the slot is granted: a run that queued for 19 minutes
+// and is then quiet for a few must not be stopped (review finding B1).
+func TestSlotWaitDoesNotCountAfterTheSlotIsGranted(t *testing.T) {
+	h := newHangHarness(t, flatCPU)
+	run := func(ctx context.Context, dir string, log io.Writer) int {
+		h.acquire(t)
+		if !waitSamples(h, ctx, 19+15) {
+			t.Error("stopped although the slot was granted only 15 minutes ago")
+		}
+		return passes(h, t)(ctx, dir, log)
+	}
+	deps := h.deps(t, run)
+	deps.SlotWait = func(int, string, int64) (bool, error) { return h.sampleCount() <= 19, nil }
+	if err := Run(context.Background(), h.r.path, deps); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.argvs) != 1 {
+		t.Errorf("attempts=%d, want 1", len(h.argvs))
+	}
+}

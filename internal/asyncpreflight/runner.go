@@ -531,18 +531,19 @@ func Run(ctx context.Context, markerPath string, deps RunDeps) error {
 					if hang == nil || !hangArmed {
 						continue
 					}
-					if hang.observe(now,
+					hung := hang.observe(now,
 						func() (os.FileInfo, error) { return os.Stat(logPath) },
-						func() (map[int]time.Duration, error) { return deps.TreeCPU(runnerPid) }) {
-						// hq-0lt7eh: queued for a test slot is not hung. A check that
-						// fails is no evidence of a hang either.
-						if deps.SlotWait != nil {
-							if queued, werr := deps.SlotWait(runnerPid, logPath, logOffset); queued || werr != nil {
-								fmt.Fprintf(logFile, "%s quiet for %s but queued for a test slot (check error: %v); not hung, the hang window restarts (hq-0lt7eh)\n", stamp(), hang.quietFor(now).Round(time.Second), werr)
-								hang.reset()
-								continue
-							}
+						func() (map[int]time.Duration, error) { return deps.TreeCPU(runnerPid) })
+					// hq-0lt7eh: queued for a test slot is not hung. Checked at every
+					// quiet sample, so the window starts again when the slot is granted.
+					// A check that fails is no evidence of a hang either.
+					if deps.SlotWait != nil && hang.quietSample(now) {
+						if queued, werr := deps.SlotWait(runnerPid, logPath, logOffset); queued || werr != nil {
+							hang.reset()
+							continue
 						}
+					}
+					if hung {
 						mu.Lock()
 						timedOutKind = "hung"
 						mu.Unlock()

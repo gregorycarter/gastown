@@ -115,6 +115,11 @@ func (h *hangWatch) observe(now time.Time, statLog func() (os.FileInfo, error), 
 	return now.Sub(h.lastProgress) >= h.window
 }
 
+// quietSample reports whether now was a sample that showed no progress.
+func (h *hangWatch) quietSample(now time.Time) bool {
+	return h.started && h.lastSample.Equal(now) && now.After(h.lastProgress)
+}
+
 // quietFor is how long the run has shown no progress.
 func (h *hangWatch) quietFor(now time.Time) time.Duration {
 	if !h.started {
